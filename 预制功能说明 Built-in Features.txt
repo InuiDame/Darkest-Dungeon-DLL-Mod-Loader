@@ -1,7 +1,7 @@
 暗黑地牢 MOD 加载器 预制功能说明（面向 MOD 制作者）
 Darkest Dungeon Mod Loader Built-in Features (for Mod Authors)
 
-最后更新 / Last updated: 2026-11-21
+最后更新 / Last updated: 2026-11-28
 
 本文介绍随加载器预装、可以直接在 MOD 中使用的功能。这些功能位于 mods\DD Mod Lib，最先加载且始终启用，你的 MOD 不需要携带对应的 DLL。
 This document covers the features that come with the loader and can be used directly in your mod. They live in mods\DD Mod Lib, load first and are always enabled, so your mod does not need to ship their DLLs.
@@ -863,3 +863,375 @@ Raises the per-class resolve level cap above the vanilla 6 (1~20). Level, XP, sk
 
 * 满级后经验不再增长的实现依赖对象类型校验，只对真实角色对象生效；非角色对象上不会写入任何字节。
   The XP pullback validates the object type and only writes on real actor objects; nothing is written on any other object.
+
+
+============================================================
+level_up_buff：升级时附加自定义 Buff / Custom Buffs on Level Up
+============================================================
+
+原版英雄升级只提高抗性数值。这个功能让你在职业的 info 文件里写一行 level_up_buff:，
+按 resolve level 给英雄附加自己定义的 buff。不写这一行时完全保持原版行为。
+In the vanilla game a hero level-up only raises resistances. This feature lets you add a
+level_up_buff: line to a class's info file to attach your own buffs at chosen resolve levels.
+Without such a line the game behaves exactly as before.
+
+
+一、快速开始 / Quick Start
+------------------------------------------------------------
+
+1. 按原版方式在自己的 buff JSON 里定义 buff，位置 <你的 MOD>/shared/buffs/*.buffs.json。
+   Define the buff in your own buff JSON at <your mod>/shared/buffs/*.buffs.json as usual.
+
+   {
+       "buffs": [
+           {
+               "id": "my_buff",
+               "stat_type": "combat_stat_add",
+               "stat_sub_type": "damage_low",
+               "amount": 0.1,
+               "rule_type": "always"
+           }
+       ]
+   }
+
+   插件调用游戏自己的加 buff 函数时会把 duration 固定为 -1（永久）、把来源写成 info 里 .source
+   指定的 Buff::Source，所以 buff 定义里的 duration / source 以 info 为准，其它字段
+   （stat_type / amount / rule 等）来自 buff 定义。
+   The plugin calls the game's own add-buff function with duration forced to -1 (permanent) and the
+   source taken from .source in the info file, so duration / source in the JSON are overridden by the
+   info line; all other fields (stat_type / amount / rule, etc.) come from the buff definition.
+
+2. 在职业 info 文件顶层加一行真实块 level_up_buff:，与 shield: / immune: / level_cap:
+   同款，不需要 // 注释。文件写在 <你的 MOD>/heroes/<英雄>/<英雄>.info.darkest。
+   Add one level_up_buff: line at the top level of the class info file, like shield: / immune: /
+   level_cap:. No // comment needed. Put the file at <your mod>/heroes/<hero>/<hero>.info.darkest.
+
+   level_up_buff: .id "my_buff" .level 2 .level 4 .source bsrc_town_event .stack false
+   resistances: ...
+   combat_skill: ...
+
+3. 重启游戏。职业名取文件所在目录名，大小写不敏感。游戏自身不认识这个块，会忽略它，
+   不会截断后面的 resistances: / combat_skill: 等块；DLL 读的是原始文本。
+   Restart the game. The class name is the directory name, case-insensitive. The game ignores this
+   unknown block without truncating the following resistances: / combat_skill: blocks; the DLL reads
+   the raw text.
+
+4. 改完 info、buff JSON 后都要重启游戏。这些文件只在启动时读取一次。
+   Restart after editing info or buff JSON; these files are read once at startup.
+
+
+二、字段规则 / Field Rules
+------------------------------------------------------------
+
+* .id <name> [name2 ...]：必须。buff id，指向 *.buffs.json 里的定义。一个 .id 后可跟多个 id，
+  它们共用这一行后面的选项；也支持裸写 level_up_buff: my_buff。
+  .id <name> [name2 ...]: required. Buff ids pointing at definitions in *.buffs.json. One .id may be
+  followed by several ids that share the options on that line; the bare form level_up_buff: my_buff
+  also works.
+
+* .level <N>：可选，可重复，范围 1~20。精确匹配到达的 resolve level：.level 6 只在 6 级触发，
+  7 级要另写 .level 7；不写则每次刷新都检查。
+  .level <N>: optional and repeatable, 1-20. Matches the resolve level exactly: .level 6 fires only
+  at level 6, so level 7 needs its own .level 7. Omit it to check on every refresh.
+
+* .source <name>：可选。用效果里 .buff_source_type 同款的实际枚举名，如 bsrc_town_event，
+  前缀可省、大小写不敏感；也兼容数字 0~33。默认 bsrc_town_event。见第四节来源说明。
+  .source <name>: optional. Uses the same enum names as an effect's .buff_source_type, e.g.
+  bsrc_town_event; the prefix may be omitted and matching is case-insensitive. Numbers 0-33 are also
+  accepted. Defaults to bsrc_town_event. See section 4 for what to choose.
+
+* .sourcedata <N>：可选整数，默认 0。
+  .sourcedata <N>: optional integer, default 0.
+
+* .stack true/false：可选，必须显式写 true 或 false。默认等价 false：按 id 份数补齐，
+  英雄身上已有足够份数就跳过；true 只在真正升级时每次叠加一条。
+  .stack true/false: optional, but must be written explicitly as true or false. The default is
+  false: top up to the target number of copies and skip when enough are present. true stacks one
+  more copy on every real level-up.
+
+* 同一文件里 id 每出现一次就追加一条规则；同一职业在多个根出现时，按本地 MOD、创意工坊 MOD、
+  游戏本体的优先级覆盖同 id 规则，同一根内部的重复保留。未知 token / 越界数值会写 WARN 并忽略整行。
+  Each occurrence of an id in one file appends a rule. When a class appears in several roots, rules
+  for the same id are overridden in the order local mod, Workshop mod, base game; duplicates within
+  one root are kept. Unknown tokens or out-of-range values log a warning and skip the whole line.
+
+
+三、写法示例 / Syntax Examples
+------------------------------------------------------------
+
+不同等级加不同 buff：每种 buff 单独一行，各写自己的 .level。
+Different buffs at different levels: one line per buff, each with its own .level.
+
+   level_up_buff: .id "buff_for_lv2" .level 2
+   level_up_buff: .id "buff_for_lv4" .level 4 .source bsrc_town
+
+一个等级加多个 buff：多行都用同一个 .level，各挂各的 buff。
+Several buffs at one level: multiple lines with the same .level.
+
+   level_up_buff: .id "lv2_atk" .level 2
+   level_up_buff: .id "lv2_hp"  .level 2 .source bsrc_town_event
+
+一行里写多条规则，遇到下一个 .id 就收束上一条；或一个 .id 后直接接多个 buff。
+Several rules on one line: the next .id closes the previous rule; one .id may also take several ids.
+
+   level_up_buff: .id "low" .level 2 .id "high" .level 4
+   level_up_buff: .id "lv2_a" "lv2_b" "lv2_c" .level 2
+
+同一个 id 写两遍 = 加两份，不用另定义新 id。命中多条同 id 规则时会跳过按 id 去重，
+让游戏真的挂上多份（游戏自己的 AddBuff 不按 id 去重）。
+Writing the same id twice adds two copies; no new id is needed. When several matching rules share an
+id, id-based dedup is skipped so the game really adds multiple copies (the game's own AddBuff does not
+dedup by id).
+
+   level_up_buff: .id "my_buff" .level 2
+   level_up_buff: .id "my_buff" .level 2
+   level_up_buff: .id "my_buff" "my_buff" .level 4
+
+
+四、生效时机与来源 / When It Applies and Source Choice
+------------------------------------------------------------
+
+* 默认按「补加模式」运行：英雄每次刷新技能（进城、读档、任务结束、部分 UI 操作）都会按
+  当前等级检查规则并补齐 buff。所以已经满级的角色不必再升一级，下一次刷新就会拿到；
+  不是只在升级那一瞬间才加。真正的升级点会额外记一条日志。
+  By default it runs in "top-up mode": every skill refresh (entering town, loading, quest end, some
+  UI actions) checks the current level and tops up buffs. A hero already at max level therefore gets
+  them on the next refresh without leveling again; they are not added only at the instant of level-up.
+  Real level-ups are logged separately.
+
+* 份数按 buff id 哈希补齐：目标份数 = 本等级命中该 id 的规则条数，实有份数不足才补，
+  重复刷新不会越叠越多。.stack true 只在真正升级时叠加。
+  Copies are topped up by buff id hash: the target is the number of matching rules at that level, and
+  a copy is added only when the hero has fewer. Repeated refreshes do not stack indefinitely.
+  .stack true stacks only on real level-ups.
+
+* 来源决定 buff 是否进存档、回城是否被清。bsrc_town_event（默认）、bsrc_district、
+  bsrc_vampire 进存档且回城不清；bsrc_town 进存档但回城会被清掉，不过下一次刷新会补回。
+  bsrc_town_event 不会在状态栏显示图标，想让玩家看到图标可用 bsrc_town。
+  The source decides whether a buff is saved and whether returning to town clears it.
+  bsrc_town_event (default), bsrc_district and bsrc_vampire are saved and survive returning to town;
+  bsrc_town is saved but cleared in town, then topped up on the next refresh. bsrc_town_event shows no
+  tray icon; use bsrc_town if you want players to see an icon.
+
+* 注意：建议使用 bsrc_district、bsrc_town_event、bsrc_vampire 这三种不会消失的源，
+  它们进存档且回城不清，buff 挂上后就一直保留。不要用 bsrc_town 这类回城会清的源，
+  否则玩家一回城 buff 就消失，要等下一次技能刷新才会补回。
+  Note: use one of the three persistent sources bsrc_district, bsrc_town_event or bsrc_vampire.
+  They are saved and survive returning to town, so the buff stays on once applied. Avoid sources
+  such as bsrc_town that are cleared in town: the buff then disappears as soon as the player returns
+  and only comes back on the next skill refresh.
+
+* 完整 34 个合法名字见 DLL 源码的 Buff::Source 表；写错名字会 WARN 并忽略整行。
+  All 34 valid names are in the Buff::Source table in the DLL source; a bad name logs a warning and
+  skips the whole line.
+
+* 本功能与 hero_level_cap 共存：等级函数直接从 Hero 虚表槽取当前函数，不依赖入口字节。
+  This feature coexists with hero_level_cap: the level function is taken from the Hero vtable slot,
+  so it does not depend on the function's entry bytes.
+
+
+五、排错 / Troubleshooting
+------------------------------------------------------------
+
+日志位置 / Log file: <游戏根目录 / game root>\DDModLoader\log\level_up_buff.log
+
+no level_up_buff blocks found
+  DLL 正常，但没扫到任何规则；检查文件是否在 heroes/<职业>/<职业>.info.darkest。
+  The DLL works but no rule was found. Check that the file is at heroes/<hero>/<hero>.info.darkest.
+
+installed: ... rules=N classes=M
+  补丁装上了；N/M 是扫到的规则数 / 职业数。
+  The patch is installed; N/M are the number of rules and classes found.
+
+Incompatible game version, NOT patching
+  当前游戏版本尚未适配，功能不生效，游戏照常运行。
+  This game version is not supported yet. The feature is off and the game runs normally.
+
+buff added: id=... hash=...
+  实际补上了 buff。看不到图标时先确认这行存在。
+  A buff was actually added. If no icon shows, first check that this line is present.
+
+满级角色没看到 buff / Max-level hero shows no buff
+  先确认日志有 buff added；用 bsrc_town 时进城会被清、要到下次刷新才补回，建议改 bsrc_town_event。
+  First check for a buff added entry. With bsrc_town the buff is cleared in town and only comes back
+  on the next refresh; consider bsrc_town_event.
+
+一键回退：删掉 info 里的 level_up_buff: 行并重启游戏，恢复原版行为，不需要删 DLL。
+To roll back, delete the level_up_buff: line from the info file and restart; the vanilla behavior
+returns without removing any DLL.
+
+
+六、发布 MOD / Publishing Your Mod
+------------------------------------------------------------
+
+* 不需要在 MOD 里携带 level_up_buff.dll。玩家安装加载器时已经有了，MOD 里的同名 DLL 不会被加载。
+  Your mod does not need to ship level_up_buff.dll. Players already get it with the loader, and a
+  same-named copy in your mod is not loaded.
+
+* 请在 MOD 说明里告知玩家需要安装 DDModLoader，并写清楚 level_up_buff: 的写法和 .level 精确匹配
+  （7 级要写 .level 7），以及 source 的选择。未安装加载器时游戏会忽略这个块。
+  Tell players in your mod description that DDModLoader is required; document the level_up_buff:
+  syntax, the exact .level matching (level 7 needs .level 7) and the source choice. Without the loader
+  the game ignores the block.
+
+* 只适配安装器内置的基准版本。游戏更新后若日志出现 Incompatible game version，需要重新适配。
+  Only the baseline build bundled with the installer is supported. After a game patch, an
+  Incompatible game version log entry means the feature needs to be updated.
+
+============================================================
+hero_aura：英雄职业光环 Buff / Hero Class Aura Buffs
+============================================================
+
+原版只有怪物职业的 info 支持 battle_modifier: 里的 .living_other_enemy_buffs 和
+.living_hero_buff_instance_ids 两个光环参数。本插件让英雄职业的 info 也能用这两个参数，
+在战斗里按同样的机制给队伍施加 buff（来源 battle_modifier，与怪物光环相同），并显示对应光环图标。
+In the vanilla game only monster-class info files support the two aura parameters .living_other_enemy_buffs
+and .living_hero_buff_instance_ids inside battle_modifier:. This feature lets hero-class info files use them
+too, applying buffs to the party in combat by the same mechanism (source battle_modifier, same as monster auras)
+and showing the matching aura icons.
+
+
+一、快速开始 / Quick Start
+------------------------------------------------------------
+
+1. 按原版方式在自己的 buff JSON 里定义要施加的 buff，位置 <你的 MOD>/shared/buffs/*.buffs.json。
+   Define the buffs to apply in your own buff JSON at <your mod>/shared/buffs/*.buffs.json as usual.
+
+2. 在英雄职业 info 文件顶层加一行 battle_modifier:，两个参数写在同一行，也可以各自单独成行。
+   文件写在 <你的 MOD>/heroes/<英雄>/<英雄>.info.darkest。
+   Add one battle_modifier: line at the top level of the hero class info file, with both parameters on the
+   same line (they may also be on separate lines). Put the file at <your mod>/heroes/<hero>/<hero>.info.darkest.
+
+   battle_modifier: .living_other_enemy_buffs "ally_buff_a" "ally_buff_b" .living_hero_buff_instance_ids "foe_debuff"
+   resistances: ...
+   combat_skill: ...
+
+3. 重启游戏，进入战斗。图标文件见第三节。
+   Restart the game and enter combat. Icon files are described in section 3.
+
+4. 游戏自身不认识英雄文件里的这两个键，会忽略它们，不会截断后面的 resistances: / combat_skill: 块；
+   DLL 读的是原始文本。改完 info 和图标后都要重启。
+   The game ignores these unknown keys in hero files without truncating the following resistances: /
+   combat_skill: blocks; the DLL reads the raw text. Restart after editing info or icons.
+
+
+二、字段规则 / Field Rules
+------------------------------------------------------------
+
+* 每个参数最多 8 个 buff id（与游戏一致）。id 支持引号（引号里可以有空格）；遇到下一个 .参数 自动停止。
+  Each parameter takes at most 8 buff ids (same as the game). Ids may be quoted (spaces allowed inside);
+  parsing stops at the next .parameter.
+
+* 两个参数在英雄身上的目标（默认，见第四节的配置可改）：
+  Default targets of the two parameters on heroes (changeable via config, see section 4):
+
+  .living_other_enemy_buffs       → 其他存活英雄（友方光环）
+  .living_other_enemy_buffs       → other living heroes (friendly aura)
+
+  .living_hero_buff_instance_ids  → 所有存活英雄，含施加者自己（敌方光环参数按字面作用于英雄）
+  .living_hero_buff_instance_ids  → all living heroes including the caster (the hostile-aura parameter
+                                    applies to heroes literally)
+
+* 增益类 buff（例如 +生命）要写在 .living_hero_buff_instance_ids 里才会落到英雄身上；按旧版"阵营镜像"
+  理解把它打到怪物会看不到效果。cfg 里可以把任一参数改成 monsters 打到怪物。
+  Put beneficial buffs (e.g. +HP) in .living_hero_buff_instance_ids so they land on heroes; treating it as a
+  mirror of the monster case and aiming it at monsters will show no effect. Config can point either parameter
+  at monsters if needed.
+
+* 施加的 buff 用 (buff id 哈希, source=25) 去重，每回合幂等，不会重复叠加。
+  Applied buffs are deduplicated by (buff id hash, source=25) and are idempotent per round, no stacking.
+
+* 职业 id 取文件所在目录名（小写比较），与 hero_level_cap 一致。
+  The class id is the file's directory name (case-insensitive), same as hero_level_cap.
+
+
+三、光环图标 / Aura Icons
+------------------------------------------------------------
+
+英雄职业按下面的路径读图标，与原版怪物的 monsters\XXX\ui\... 对应，图片放你自己的 MOD 里即可：
+Hero classes read icons from the paths below, matching the vanilla monster paths monsters\XXX\ui\...;
+put the images in your own mod:
+
+  heroes\<职业>\ui\<职业>.tray_battle_modifier_buff.png       友方光环 / friendly aura
+  heroes\<职业>\ui\<职业>.tray_battle_modifier_debuff.png      敌方光环 / hostile aura
+  heroes\<职业>\ui\<职业>.skill_overlay_battle_modifier.png    技能覆盖图 / skill overlay
+
+* 尺寸沿用原版 24×24。<职业> 就是 info 文件所在目录名。
+  Use the original 24x24 size. <hero> is the info file's directory name.
+
+* 只在对应职业确实配置了光环时才加载这些图；缺文件时该图标不显示，不影响 buff 本身。
+  Icons are loaded only for classes that actually have aura parameters; a missing file hides that icon
+  without affecting the buff itself.
+
+
+四、配置 / Configuration
+------------------------------------------------------------
+
+配置文件 <游戏根目录>\DDModLoader\cfg\hero_aura.cfg，首次启动自动生成，之后不覆盖。改完重启游戏。
+Config file: <game root>\DDModLoader\cfg\hero_aura.cfg, generated on first launch and never overwritten
+afterwards. Restart the game after editing.
+
+  enabled=1            0 时完全不装 hook；没有任何英雄光环参数时插件本来就不装 hook
+  enabled=1            0 disables all hooks; with no hero aura parameters the plugin installs no hooks anyway
+
+  debug=0              1 打开 DKUtil 调试日志
+  debug=0              1 enables DKUtil debug logging
+
+  friendly_target=heroes   .living_other_enemy_buffs 的目标，heroes（其他英雄）或 monsters
+  friendly_target=heroes   target of .living_other_enemy_buffs: heroes (other heroes) or monsters
+
+  hostile_target=heroes    .living_hero_buff_instance_ids 的目标，heroes（所有英雄）或 monsters
+  hostile_target=heroes    target of .living_hero_buff_instance_ids: heroes (all heroes) or monsters
+
+  include_self=0        友方光环是否也作用于施加者自己（原版怪物光环排除自己）
+  include_self=0        whether the friendly aura also affects the caster (vanilla monster auras exclude it)
+
+  tray_icons=1          英雄光环 tray 图标；若进战斗闪退改成 0 可立即关掉图标而保留 buff
+  tray_icons=1          hero aura tray icons; if combat crashes, set to 0 to disable icons while keeping buffs
+
+
+五、排错 / Troubleshooting
+------------------------------------------------------------
+
+日志位置 / Log file: <游戏根目录 / game root>\DDModLoader\log\hero_aura.log
+
+* hero aura from info: class=xxx ... 表示 info 行被读到；没有这行说明路径或职业名不对。
+  hero aura from info: class=xxx ... means the info line was read; if missing, the path or class name is wrong.
+
+* installed: apply +... 表示校验通过、hook 已装。出现 Incompatible game version 说明游戏更新了，需要重新适配。
+  installed: apply +... means validation passed and hooks are installed. Incompatible game version means the
+  game was updated and the feature needs re-adaptation.
+
+* hero aura ... applied 表示施加了一次 buff（只记前 16 次）。
+  hero aura ... applied means a buff was applied once (only the first 16 are logged).
+
+* hero tray intercepted 表示查表命中被换成英雄假类；tray icon load: ... a=N b=N 里 a/b 非 0 表示图片加载成功。
+  hero tray intercepted means a class-table hit was replaced with the hero fake class; in
+  tray icon load: ... a=N b=N a nonzero a/b means the image loaded successfully.
+
+* 看不到 buff 效果：先确认增益 buff 写在 .living_hero_buff_instance_ids，且 hostile_target=heroes（默认）。
+  No visible buff effect: confirm the beneficial buff is in .living_hero_buff_instance_ids and that
+  hostile_target=heroes (the default).
+
+* 不显示图标：确认上面第三节的三张图存在且职业名正确；tray_icons 保持 1。
+  No icon shown: confirm the three images in section 3 exist with the correct class name and tray_icons stays 1.
+
+
+六、发布 MOD / Publishing Your Mod
+------------------------------------------------------------
+
+* 不需要在 MOD 里携带 hero_aura.dll。玩家安装加载器时已经有了，MOD 里的同名 DLL 不会被加载。
+  Your mod does not need to ship hero_aura.dll. Players already get it with the loader, and a same-named
+  copy in your mod is not loaded.
+
+* 请在 MOD 说明里告知玩家需要安装 DDModLoader，并写清两个参数的写法和目标（默认都作用于英雄方）、
+  职业名取目录名，以及第三节的图标路径。未安装加载器时游戏会忽略这两个键。
+  Tell players in your mod description that DDModLoader is required; document the two parameters' syntax
+  and targets (both aim at heroes by default), that the class name is the directory name, and the icon paths
+  in section 3. Without the loader the game ignores both keys.
+
+* 只适配安装器内置的基准版本（Steam 64 位，SHA1 9db2d73b…）。游戏更新后若日志出现版本不匹配，
+  需要重新适配。
+  Only the baseline build bundled with the installer is supported (Steam 64-bit, SHA1 9db2d73b...).
+  After a game patch, a version mismatch in the log means the feature needs to be re-adapted.
+

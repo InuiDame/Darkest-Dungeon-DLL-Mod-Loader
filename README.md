@@ -39,7 +39,7 @@
 | --- | --- |
 | `cfg\DDModLoader.cfg` | 每个 DLL 的启用状态 |
 | `cfg\extra_mods.cfg` | 额外 MOD 目录，每行一个绝对路径 |
-| `cfg\DeathBlowCap.cfg`、`cfg\ProtectionCap.cfg` | 预制功能的配置，重新安装时保留 |
+| `cfg\DeathBlowCap.cfg`、`cfg\ProtectionCap.cfg`、`cfg\hero_aura.cfg` | 预制功能的配置，重新安装时保留 |
 | `ini\gui.ini` | 配置工具的游戏目录和视图设置，位于配置工具所在目录 |
 | `log\DDModLoader.log` | 加载器日志，无法写入时退回 `%LOCALAPPDATA%\DDModLoader` 或系统临时目录 |
 | `log\<插件名>.log` | 预制功能的日志 |
@@ -56,6 +56,8 @@
 | `DarkestCrashFix.dll` | 修复主程序的 4 类闪退：自定义祖产货币回城结算、无主 ActorDot、传送 ActorDot、BuffFX 叠加（贡献者：局师傅） |
 | `DeathBlowCapMod.dll` | 修改死门抗性上限，默认保持原版 87% |
 | `ProtectionCapMod.dll` | 修改保护上限，默认保持原版 80% |
+| `level_up_buff.dll` | 英雄升级时按 resolve level 附加自定义 buff，写法见《预制功能说明》 |
+| `hero_aura.dll` | 让英雄职业 info 也能用 `.living_other_enemy_buffs` / `.living_hero_buff_instance_ids` 两个光环参数，写法见《预制功能说明》 |
 | `MinHook.x64.dll` | MinHook 运行库，供依赖它的 DLL MOD 使用 |
 
 ## 快速使用  
