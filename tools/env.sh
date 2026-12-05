@@ -14,7 +14,9 @@ export DDPluginAuthor="$(dd_reg DDPluginAuthor)"
 if [ "${DD_DEPLOY:-0}" = 1 ]; then
     export DDPath="$(dd_reg DDPath)"
 else
-    unset DDPath
+    # Git Bash 里用户级 DDPath 可能以全大写 DDPATH 出现，两个都要清掉，
+    # 否则 xmake 依旧会看到它并把 DDCore.dll 部署进真实安装。
+    unset DDPath DDPATH
 fi
 
 # Git Bash 下 xmake 默认选 mingw，配置时必须指定平台

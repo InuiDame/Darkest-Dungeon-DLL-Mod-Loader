@@ -128,17 +128,64 @@ const EvidenceDef kEvidenceRows[] = {
 };
 #undef DD_LAYOUT
 #undef DD_EVIDENCE
+
+// 组（U1 修复 FD，审核 B 的阻断 2）：成员列表按 #__VA_ARGS__ 整个变成一个字符串（"A, B, C"，换行和多余的空白被预处理器
+// 压成一个空格），Tables 里按逗号切开。DD_GROUP 的默认定义（layout.inc 的 #ifndef）在前两遍包含时已经生效，这里先 #undef
+#undef DD_GROUP
+struct GroupRow {
+    const char* id;
+    const char* text;
+    const char* members;
+};
+
+const GroupRow kGroupRows[] = {
+#define DD_LAYOUT(id, type, value, need, check, deps)
+#define DD_EVIDENCE(id, sig, origin, arg, where, span, pattern, at, read, mul, rel, add)
+#define DD_GROUP(id, text, ...) { #id, text, #__VA_ARGS__ },
+#include "layout.inc"
+};
+#undef DD_LAYOUT
+#undef DD_EVIDENCE
 #undef DD_OFFLINE
 #undef DD_UNVERIFIED
 #undef DD_NAMES
 #undef DD_VALUES
+#undef DD_GROUP
+#undef DD_STRUCT
+#undef DD_FIELDS
+#undef DD_POSITIONAL
+
+std::vector<std::string_view> SplitMembers(std::string_view text)
+{
+    std::vector<std::string_view> out;
+    while (!text.empty()) {
+        const std::size_t comma = text.find(',');
+        std::string_view part = text.substr(0, comma);
+        while (!part.empty() && (part.front() == ' ' || part.front() == '\t' || part.front() == '\n' || part.front() == '\r')) {
+            part.remove_prefix(1);
+        }
+        while (!part.empty() && (part.back() == ' ' || part.back() == '\t' || part.back() == '\n' || part.back() == '\r')) {
+            part.remove_suffix(1);
+        }
+        if (!part.empty()) {
+            out.push_back(part);
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        text.remove_prefix(comma + 1);
+    }
+    return out;
+}
 
 struct Tables {
     std::vector<SigDef> sigs;
     std::vector<ItemDef> items;
     std::vector<EvidenceDef> evidence;
+    std::vector<GroupDef> groups;
     std::unordered_map<std::string_view, int> sigIndex;
     std::unordered_map<std::string_view, int> itemIndex;
+    std::unordered_map<std::string_view, int> groupIndex;
 
     Tables()
     {
@@ -164,6 +211,10 @@ struct Tables {
         std::unordered_map<std::string_view, std::uint32_t> counters;
         for (auto& ev : evidence) {
             ev.index = counters[ev.item]++;
+        }
+        for (const auto& row : kGroupRows) {
+            groupIndex.emplace(row.id, static_cast<int>(groups.size()));
+            groups.push_back(GroupDef{ row.id, row.text, SplitMembers(row.members) });
         }
     }
 };
@@ -233,6 +284,14 @@ std::int64_t ItemValue(std::string_view name)
 const std::vector<SigDef>& Signatures() { return T().sigs; }
 const std::vector<ItemDef>& Items() { return T().items; }
 const std::vector<EvidenceDef>& Evidence() { return T().evidence; }
+const std::vector<GroupDef>& Groups() { return T().groups; }
+
+int FindGroup(std::string_view id)
+{
+    const auto& index = T().groupIndex;
+    const auto it = index.find(id);
+    return it == index.end() ? -1 : it->second;
+}
 
 int FindSig(std::string_view id)
 {
@@ -551,7 +610,7 @@ void Scanner::Scan(const Pattern& pattern, std::int64_t begin, std::int64_t end,
 
 namespace {
 
-// Query 类名表：0x80 字节一项（ClassNameStride），最多 64 项（QueryClassCapacity），全部以 Query 结尾的那张（sigs.py 的
+// Query 类名表：0x80 字节一项（QueryClassNameStride），最多 64 项（QueryClassCapacity），全部以 Query 结尾的那张（sigs.py 的
 // select_query_class_names）。返回是否选中和项数
 bool SelectQueryClassNames(const ImageView& image, std::uint32_t candidate, std::uint32_t* count)
 {
@@ -1104,14 +1163,72 @@ CheckReport RunCheck(const ImageView& image, const Scanner& scanner, const std::
             state = ItemState::Blocked;
         }
     }
+    report.groups = EvaluateGroups(report, sigs);
     report.tableMicros = evaluator.FunctionTableMicros();
     report.micros = NowMicros() - start;
     return report;
 }
 
-Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bool knownBuild, std::vector<PolicyLine>* log)
+std::vector<GroupResult> EvaluateGroups(const CheckReport& report, const std::vector<SigResult>& sigs)
 {
-    (void)sigs;
+    // 和 verify.group_verdicts 逐条对应（规则见 layout_check.h）
+    const auto& groups = Groups();
+    const auto& items = Items();
+    std::vector<GroupResult> out(groups.size());
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        for (const std::string_view member : groups[g].members) {
+            bool bad = false;
+            if (const int ii = FindItem(member); ii >= 0) {
+                const auto i = static_cast<std::size_t>(ii);
+                const ItemState state = i < report.items.size() ? report.items[i] : ItemState::Ok;
+                bad = items[i].check == ItemCheck::Runtime && (state == ItemState::Fail || state == ItemState::Blocked);
+            } else if (const int si = FindSig(member); si >= 0) {
+                const auto s = static_cast<std::size_t>(si);
+                const bool failed = s < sigs.size() && sigs[s].scanned && !sigs[s].ok && !sigs[s].external;
+                const bool misbound = std::find(report.misbound.begin(), report.misbound.end(), member) != report.misbound.end();
+                bad = failed || misbound;
+            }
+            if (bad) {
+                out[g].ok = false;
+                out[g].triggers.push_back(member);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<SigUse> UsableSignatures(const CheckReport& report, const std::vector<SigResult>& sigs)
+{
+    const auto& defs = Signatures();
+    const auto& groups = Groups();
+    std::vector<SigUse> out(defs.size());
+    for (std::size_t s = 0; s < defs.size(); ++s) {
+        SigUse& use = out[s];
+        if (s >= sigs.size() || !sigs[s].ok) {
+            use.problem = s < sigs.size() ? sigs[s].problem : "没有解析结果";
+            continue;
+        }
+        const std::string_view id(defs[s].id);
+        if (std::find(report.misbound.begin(), report.misbound.end(), id) != report.misbound.end()) {
+            use.withheld = true;
+            use.problem = "同一性依据不成立，可能绑到了别的函数";
+            continue;
+        }
+        for (std::size_t g = 0; g < groups.size() && g < report.groups.size(); ++g) {
+            if (!report.groups[g].ok && std::find(groups[g].members.begin(), groups[g].members.end(), id) != groups[g].members.end()) {
+                use.withheld = true;
+                use.problem = std::string("同组 ") + groups[g].id + " 不成立，整组按不成立处理";
+                break;
+            }
+        }
+        use.usable = !use.withheld;
+    }
+    return out;
+}
+
+Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bool knownBuild, std::vector<PolicyLine>* log,
+    bool candidate)
+{
     Gate gate;
     const auto& items = Items();
     const auto& evidence = Evidence();
@@ -1246,6 +1363,66 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
         }
         return text;
     };
+    // 组规则（U1 修复 FD，审核 B 的阻断 2，规则见 layout_check.h 的 EvaluateGroups）：一组里有成员运行时不成立，整组按不成立
+    // 处理，组里每个成员依赖的能力和主题都停用（读写都停）。依据成立的成员值也可能是错的（相邻同形状字段换序时，只按位置匹配
+    // 的依据照样成立），所以不能只停不成立的那一项。已经按不成立停过的成员（Fail 项、失效或同一性依据不成立的特征码）不重复
+    {
+        const auto groupResults = EvaluateGroups(report, sigs);
+        const auto& groups = Groups();
+        const auto isMisbound = [&](std::string_view id) {
+            return std::find(report.misbound.begin(), report.misbound.end(), id) != report.misbound.end();
+        };
+        for (std::size_t g = 0; g < groups.size() && g < groupResults.size(); ++g) {
+            if (groupResults[g].ok) {
+                continue;
+            }
+            const GroupDef& group = groups[g];
+            std::vector<std::string> triggers;
+            for (const auto t : groupResults[g].triggers) {
+                triggers.emplace_back(t);
+            }
+            const std::string why = "同组 " + std::string(group.id) + " 的 " + joinIds(triggers) + " 运行时不成立，整组按不成立处理";
+            std::vector<std::string> victims;
+            std::set<std::string> words;
+            for (const std::string_view member : group.members) {
+                if (const int ii = FindItem(member); ii >= 0) {
+                    const auto i = static_cast<std::size_t>(ii);
+                    if (i < report.items.size() && report.items[i] == ItemState::Fail) {
+                        continue;  // 上面已经按「运行时依据不成立」停了它的全部依赖
+                    }
+                    const std::string disabled = failDeps(items[i], why);
+                    for (const auto word : SplitWords(disabled)) {
+                        words.emplace(word);
+                    }
+                    victims.emplace_back(member);
+                } else if (const int si = FindSig(member); si >= 0) {
+                    const auto s = static_cast<std::size_t>(si);
+                    if (s >= sigs.size() || !sigs[s].ok || isMisbound(member)) {
+                        continue;  // 失效的特征码 DDCore 不用它的地址；同一性依据不成立的上面已经停过
+                    }
+                    for (const auto word : SplitWords(Signatures()[s].deps)) {
+                        if (word.substr(0, 6) == "topic:") {
+                            gate.DisableTopic(std::string(word.substr(6)), false, "特征码 " + std::string(member) + "：" + why);
+                        } else if (Dep dep{}; ParseDep(word, &dep) && dep != Dep::Check && dep != Dep::Loader) {
+                            gate.Disable(dep, "特征码 " + std::string(member) + "：" + why);
+                        } else {
+                            continue;
+                        }
+                        words.emplace(word);
+                    }
+                    victims.emplace_back(member);
+                }
+            }
+            std::string disabledText;
+            for (const auto& word : words) {
+                disabledText += (disabledText.empty() ? "" : " ") + word;
+            }
+            say(2, "组 " + std::string(group.id) + "（" + group.text + "）不成立：" + joinIds(triggers) + " 运行时不成立，整组按不成立处理；" +
+                (victims.empty() ? std::string("组里没有别的成员要停") : "组里一起按不成立处理的 " + joinIds(victims)) +
+                "，停用 " + (disabledText.empty() ? std::string("（无）") : disabledText));
+        }
+    }
+
     const char* scope = knownBuild ? "依据没法求值" : "未知版本上不能运行时核对";
     for (const auto& [dep, ids] : unverifiedWrites) {
         const std::string reason = std::string(scope) + "：" + joinIds(ids);
@@ -1274,7 +1451,10 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
         say(1, "加载器依赖的布局项（" + joinIds(loaderItems) +
             "）由加载器自己核对（唯一命中、DD_ENTRY、函数入口、偷取字节数），加载器不读布局清单，DDCore 不管");
     }
-    if (knownBuild && (acceptedOffline || acceptedNone)) {
+    if (knownBuild && candidate && (acceptedOffline || acceptedNone)) {
+        say(1, "候选版本：只能离线核对的 " + std::to_string(acceptedOffline) + " 项、没有静态依据的 " + std::to_string(acceptedNone) +
+            " 项不停用（候选模式只在测试目录里生效；这些项由这次运行的结构化核对记录 LAYOUT-RECORD 和 accept 时的确认清单核实）");
+    } else if (knownBuild && (acceptedOffline || acceptedNone)) {
         say(0, "已知版本：只能离线核对的 " + std::to_string(acceptedOffline) + " 项、没有静态依据的 " + std::to_string(acceptedNone) +
             " 项按 accept 时的离线核对和自检处理，不停用");
     }

@@ -104,6 +104,14 @@ struct Topic {
     bool firstSeen = false;
 };
 
+// 布局核对按主题停用时，这个主题算不算「写」（ADR 0036）：可写、可取消，或者背后装内联 hook、改虚表槽。依赖的布局项
+// 不能核对时，「写」的主题停用、只读的照常（Gate::TopicOff 的 writes）。DDCore 的 ApplyTopicGate 和单元测试共用这一处
+// （审核 B 备注 1：原来两边各写一遍，hooked 标志被改坏时单元测试抓不住）
+inline bool GatedAsWrite(const Topic& topic)
+{
+    return topic.writable || topic.cancellable || topic.hooked;
+}
+
 class Hub
 {
 public:

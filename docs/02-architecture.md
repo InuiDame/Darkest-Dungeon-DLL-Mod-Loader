@@ -29,14 +29,14 @@ DD.ModLoader/
 ├─ xmake/          公共规则 dd.native、Plugin.h 模板、版本资源
 ├─ common/         加载器和 DDCore 共用的头：PE 导出解析、特征码扫描、启动约定
 ├─ loader/         dbghelp 代理
-├─ core/           DDCore.dll（combat/ events/ game/ hook/ logic/ persist/ plugin/ runtime/）
+├─ core/           DDCore.dll（combat/ events/ game/ hook/ logic/ persist/ plugin/ runtime/；src/candidate.* 是候选模式的结构化核对记录）
 ├─ sdk/include/dd/ 公共头：C ABI 和 header-only 的 C++ 封装
 ├─ sdk/lua/        Lua Mod 用的 LuaLS 类型声明（dd_topics.lua 由 tools/gen_lua_types.py 生成）
 ├─ lua/            DDLua.dll：VM、沙箱、预算、按存档的会话、事件绑定、调度器、actor 句柄、Buff 与 Effect 的绑定（combat.cpp）
 ├─ templates/      native 插件模板、Lua Mod 模板（templates/lua/）
 ├─ examples/       hello_native、hello_events、lua/hello_lua、lua/shield_lite（DDShield 护盾的 Lua 复刻）
-├─ tests/          unit/ 不依赖游戏的单元测试，plugins/ 游戏内自检和探针插件，lua/ 测试用和场景用的 Lua Mod
-├─ tools/          rig.py、dd_update.py（校验、修复、自测，模块在 ddupdate/，基线在 baseline/）、event_coverage.py 等，见 06-workflow.md
+├─ tests/          unit/ 不依赖游戏的单元测试，plugins/ 游戏内自检和探针插件（probe_layout 和 layout_record.h 写候选运行的核对记录），lua/ 测试用和场景用的 Lua Mod
+├─ tools/          rig.py、dd_update.py（校验、修复、确认、复查、自测，模块在 ddupdate/，基线和确认记录在 baseline/）、candidate_check.py（候选运行的检查）、event_coverage.py 等，见 06-workflow.md
 ├─ spikes/p0/      P0 的验证代码，不在构建中，只作参考
 └─ docs/
 ```
@@ -57,7 +57,9 @@ CampaignUnload 退出存档（回主菜单、切换存档），Campaign 销毁�
 
 所有阶段回调都在主线程。阶段在 `UpdateStateInternal` 入口（`3DCE10`，每帧一次）判定，这个 hook 只在有新协议插件时安装。`CampaignLoad` 的判定是「状态机离开 `as_load_campaign` 且 `Campaign::Current` 非空」，依据见 `knowledge/dd1/runtime.md` 的「状态机」。
 
-代理和 `DDCore` 之间只有 `DDCore_Boot`、`DDCore_AppSystemsCreated` 两个导出（`common/boot_abi.h`）。旧式加载线程跳过新协议 DLL（解析 PE 导出表判断，不运行 DllMain）和 `DDCore.dll` 本身。新协议插件的扫描由 `DDCore` 负责，目录顺序、`DDModLoader.cfg` 启用状态、`DD Mod Lib` 强制和同名去重的语义与旧式路径一致。
+主菜单左上角版本由游戏把 `str_build_number` 格式化进 0x100 字节栈缓冲；加载器在 `loader/version_ui.h` hook 格式化函数入口，用返回地址确认是 `FrontEndDisplay::PrePanelShowInternal` 的那一次调用，追加 `\n加载器版本：<version>`。版本号由 `loader/xmake.lua` 生成为「构建日期.当日构建次数」（`2026.12.5.1`），计数器在 `build/loader_build_counter.txt`（gitignore），构建成功后 +1。特征码在 Steam 和离线版各唯一命中；不命中或入口字节不符时不装 hook，游戏显示不受影响。
+
+代理和 `DDCore` 之间只有 `DDCore_Boot`、`DDCore_AppSystemsCreated` 两个导出（`common/boot_abi.h`）。旧式加载线程跳过新协议 DLL（解析 PE 导出表判断，不运行 DllMain）和 `DDCore.dll` 本身。新协议插件的扫描由 `DDCore` 负责，目录顺序、`DDModLoader.cfg` 启用状态、`DD Mod Lib` 强制和同名去重的语义与旧式路径一致。配置解析和启用判定共用 `common/dll_config.h`：**不在 cfg 里的 DLL 一律不加载**，只有 GUI 勾选并保存（或从 GUI 启动游戏时自动保存）写了 `1|路径` 才加载；`DD Mod Lib` 的预制 DLL 强制加载，不读这份配置。GUI 从 GUI 启动前静默保存勾选状态，避免忘记点保存。
 
 ## Native ABI
 
@@ -77,7 +79,7 @@ ABI 版本是 `major.minor`，主版本不同拒绝，插件的次版本高于 `
 | `task` | 主线程任务队列、延时 | P1 完成 |
 | `lifecycle` | 阶段回调 | P1 完成 |
 | `hook` | 仲裁后的 hook 安装，见下节 | P1 完成 |
-| `game_info` | 版本、路径 | P1 完成 |
+| `game_info` | 版本、路径；U1 修复 FE 加了 `run_id`（这次运行的标识）、`manifest_sha256`（构建 DDCore 时的清单哈希）、`layout_mode`（`known`、`unknown`、`candidate`），插件写候选运行的结构化记录用 | P1 完成，U1 扩充 |
 | `events` | 订阅、发布、优先级、作用域、取消 | P2 完成 |
 | `game` | 当前存档的启用 Mod 列表和目录；actor 句柄（[ADR 0024](adr/0024-actor-handles-are-values.md)：英雄用 hero id 走名册反查，怪物用 guid 加 DDCore 的战斗序号走当前战斗反查，guid 只在一场战斗内唯一）和 HP、最大生命、压力、职业的读取；当前队伍、当前战斗的怪物、战斗状态的只读枚举（`party_heroes`、`battle_monsters`、`battle_state`，每个指针按 ADR 0024 核对成员关系才给句柄，P5 的 `dd.raid` 在这上面扩展，[ADR 0034](adr/0034-party-monster-enumeration.md)） | P3 完成，P4 加只读枚举，P5 扩充 |
 | `combat` | buff 的读写和标签、定义注册、effect 的查询施加和文本定义、规则扩展、技能句柄，见下节 | P4 完成 |
@@ -127,17 +129,18 @@ DDLua 这一侧（`lua/src/combat.cpp`）：所有 Lua Mod 共用 DDLua 这一�
 
 地址只用特征码，规则见 [ADR 0006](adr/0006-signature-addressing.md)；地址之外的游戏布局和整条更新流水线见 [ADR 0035](adr/0035-update-pipeline.md)，运行时核对和停用见 [ADR 0036](adr/0036-runtime-layout-check.md)。
 
-- **布局清单**：`core/src/game/signatures.inc`（地址）和 `layout.inc`（结构偏移和大小、虚表槽位、枚举表、事件和 Query 负载偏移、命中位置上的固定偏移）是唯一来源，加载器、DDCore、`tools/dd_update.py` 都读它们，C++ 经 `layout.h` 取常量（`layout::k<名字>`）。每一项带依赖表（失效时影响哪些服务和主题）和依据：运行时可求值的 `DD_EVIDENCE`、只能离线求值的 `DD_OFFLINE`，或者 `DD_UNVERIFIED` 写明怎么核实。格式写在两个文件开头。
+- **布局清单**：`core/src/game/signatures.inc`（地址）和 `layout.inc`（结构偏移和大小、虚表槽位、枚举表、事件和 Query 负载偏移、命中位置上的固定偏移、函数原型的参数个数、字段宽度）是唯一来源，加载器、DDCore、`tools/dd_update.py` 都读它们，C++ 经 `layout.h` 取常量（`layout::k<名字>`）。每一项带依赖表（失效时影响哪些服务和主题）和依据：运行时可求值的 `DD_EVIDENCE`、只能离线求值的 `DD_OFFLINE`，或者 `DD_UNVERIFIED` 写明怎么核实。一起变的项编成组（`DD_GROUP`，C++ 和 Python 都用）；结构和字段宽度（`DD_STRUCT`、`DD_FIELDS`）、只按位置匹配的依据（`DD_POSITIONAL`）、确认机制的关联函数和人工声明（`DD_FUNC`、`DD_ATTEST`）只给 Python 用。`signatures.inc` 末尾的 `DD_KNOWN_BUILD` 是已知版本，`DD_CANDIDATE_BUILD` 是 `repair --apply` 写、accept 换成 `DD_KNOWN_BUILD` 的候选记录。格式写在两个文件开头。
 - **`signatures.inc` 的写法约定**：内联语义 hook 的特征码把入口 steal 字节写成通配（入口可能已被别的 DLL hook），`DD_ENTRY` 给出真实入口字节，`DD_CHAIN_TARGET` 标记 DDCore 内部串联的目标（校验时不算重叠错误），`ANCHOR` 是只给依据当锚点的特征码。
-- **运行时核对**（`core/src/game/layout_check.cpp`）：`game::Resolve` 扫描特征码之后、装任何 hook 之前，对全部运行时依据求值（自己解析异常目录，语义和 `tools/ddupdate` 的 Python 实现相同，`tests/layout_compare` 的对照测试逐项比较）。约 60 ms 扫描加 13 ms 求值。
-- **停用**：不成立的项按依赖表停用读写能力和主题；未知版本上只能离线核对、没有静态依据的项按「不能核对」处理，停用写能力和可写的主题，只读的照常；依赖表里有 `core` 的必需项落到停用时 DDCore 整体停用。开关是 `game::Addresses::gate`，服务入口查 `Gated(...)`，主题经 `Hub::Gate` 标成不可用。特征码的同一性依据不成立时这条特征码不给地址。
-- **离线校验和修复**（`tools/dd_update.py`，[06-workflow.md](06-workflow.md) 的「游戏更新后」）：`verify` 在运行时核对之外还做要反汇编或要基线的检查：HOOK 偷取范围和入口、命中的函数是不是基线里的同一个（同一性）、依据唯一命中的位置是不是基线里那条指令（依据位置核对，没法对照又没有佐证时记为无法确认、不算通过）、同组（`DD_GROUP`）有成员变了时列出组里要人工核实的项；`repair` 定位失效项、给出补丁和逐项可信度，`accept` 把新版本记为已知、生成基线（只放行运行时自己会发现的失效，NONE 项、同组升级的项、无法确认的项要逐项确认，确认记录进仓库）；`selftest` 用盲定位和变异样本自测。
+- **运行时核对**（`core/src/game/layout_check.cpp`）：`game::Resolve` 扫描特征码之后、装任何 hook 之前，对全部运行时依据求值（自己解析异常目录，语义和 `tools/ddupdate` 的 Python 实现相同，`tests/layout_compare` 的对照测试逐项、逐组比较）。HOOK 的命中位置必须是函数入口（命中落在某个函数中间时这条特征码失效），这一条也在运行时做。Steam 版实测约 60–70 ms 扫描（含 3–9 ms 建函数表）加 10 ms 求值 117 条依据（U1 修复 FE 的自检）。
+- **停用**：不成立的项按依赖表停用读写能力和主题；同一组（`DD_GROUP`）里有一项运行时不成立时，整组按不成立处理，组里每个成员依赖的能力和主题都停（U1 修复 FD）。未知版本上只能离线核对、没有静态依据的项按「不能核对」处理，停用「写」的能力和主题：写游戏内存、调用游戏函数、装内联 hook、改虚表槽都算写，可写、可取消或背后装 hook 的主题都停（`events::GatedAsWrite`），只读的照常；依赖表里有 `core` 的必需项落到停用时 DDCore 整体停用。开关是 `game::Addresses::gate`，服务入口查 `Gated(...)`，主题经 `Hub::Gate` 标成不可用。特征码的同一性依据不成立、或者所在的组不成立时，这条特征码不给地址。
+- **候选版本**（U1 修复 FE，[ADR 0036](adr/0036-runtime-layout-check.md)「候选版本」）：环境变量 `DD_LAYOUT_CANDIDATE` 等于正在运行的 exe 的 SHA1、exe 在测试目录里（实际路径也是）、构建里有这个 SHA1 的 `DD_CANDIDATE_BUILD`，三个条件都满足时（`game::DecideCandidate`、`core.cpp` 的 `CandidateBoot`）DDCore 按已知版本运行，日志开头写横幅；DDCore（`core/src/candidate.*`）、`test_events`、`probe_layout`（`tests/plugins/layout_record.h`）对没有静态依据的项写结构化核对记录 `LAYOUT-RECORD`（运行标识、exe SHA1、清单哈希、项名、值、检查、结论）。`rig.py run --candidate` 设开关；记录的解析、校验和覆盖表在 `tools/ddupdate/records.py`，检查工具 `tools/candidate_check.py`。
+- **离线校验和修复**（`tools/dd_update.py`，[06-workflow.md](06-workflow.md) 的「游戏更新后」）：`verify` 在运行时核对之外还做要反汇编或要基线的检查：HOOK 偷取范围和入口、命中的函数是不是基线里的同一个（同一性）、依据唯一命中的位置是不是基线里那条指令（依据位置核对，没法对照又没有佐证时记为无法确认、不算通过）、依据模式的结尾有没有锚、同一结构里字段有没有重叠、组级结论（和运行时的组规则同义）、同组有成员变了时列出组里要人工核实的项，只用已知版本的基线当参照；`repair` 定位失效项、给出补丁和逐项可信度，`repair --apply --label` 同时写候选记录；`accept` 是用户的步骤（终端里答 `yes`），把候选记录换成 `DD_KNOWN_BUILD`、生成基线（只放行运行时自己会发现的失效，NONE 项、同组升级的项、无法确认的项要用确认清单逐项或按组确认：候选运行的结构化记录、关联函数里的反汇编复核、清单允许的人工声明，确认记录进仓库，存确认时和接受后的清单哈希）；`audit` 事后复查确认记录；`selftest` 用盲定位和变异样本自测。
 
 ## 主要风险
 
 | 风险 | 对策 |
 | --- | --- |
-| 游戏更新使特征码或结构偏移失效 | 离线校验和修复（ADR 0035）；运行时核对布局清单，失败时按依赖表停用，不崩溃、不读写错位置（ADR 0006、0036） |
+| 游戏更新使特征码或结构偏移失效 | 离线校验和修复（ADR 0035）；运行时核对布局清单，失败时按依赖表和组停用（ADR 0006、0036）。运行时核对发现不了的变化（依据误绑定到邻居字段、诱饵函数、相邻同形状字段换序、原型变了）写在 ADR 0036 的「局限」里，靠游戏更新后先跑离线工具、accept 时人工确认兜底 |
 | 脚本改动战斗导致 PvP 不同步 | PvP 中不派发会改结算的订阅（ADR 0011） |
 | 脚本错误拖垮游戏 | 回调 SEH 隔离；Lua 全部保护调用，执行预算按真实时间（[ADR 0020](adr/0020-lua-budget-best-effort.md)），原生异常后丢弃 VM |
 | 悬垂的游戏对象 | 事件负载只在回调期间有效（[ADR 0023](adr/0023-lua-payload-and-coroutines.md)）；跨回调保存用不带指针的句柄 |

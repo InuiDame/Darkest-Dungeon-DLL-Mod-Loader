@@ -109,4 +109,40 @@ bool HookEntryBytes(const char* id, std::vector<std::uint8_t>& out);
 // 已知版本的名字（"steam"/"nosteam"），未知返回 nullptr
 const char* BuildLabel(const std::string& sha1);
 
+// ---- 候选版本（U1 修复 FE，审核 C 的阻断 1；ADR 0036「候选版本」）----
+
+// signatures.inc 的 DD_CANDIDATE_BUILD 里这个 SHA1 的版本名，没有时 nullptr
+const char* CandidateLabel(const std::string& sha1);
+
+// exe 是否在测试目录里：路径是 …\steamapps\common\DarkestDungeon_<字母、数字、下划线、减号>\_windows（或 _windowsnosteam）
+// \win64\Darkest.exe（目录名照 tools/rig.py 的 RIG_NAME_PATTERN，大小写不敏感）。真实安装是 …\common\DarkestDungeon，不符合。
+// 允许 \\?\ 前缀（GetFinalPathNameByHandleW 的输出）。不符合时 why 写明哪一段不对
+bool IsTestRigExe(const std::wstring& exePath, std::string* why);
+
+struct CandidateInput {
+    bool envSet = false;           // 设了环境变量 DD_LAYOUT_CANDIDATE
+    std::string envValue;          // 它的值（期望是正在运行的 exe 的 SHA1）
+    std::string exeSha1;           // 正在运行的 exe 的 SHA1（小写十六进制）
+    std::wstring exePath;          // GetModuleFileNameW 的路径
+    std::wstring finalExePath;     // 打开 exe 文件后 GetFinalPathNameByHandleW 的路径（解开联接、符号链接）；取不到时为空
+    const char* knownLabel = nullptr;      // BuildLabel(exeSha1)
+    const char* candidateLabel = nullptr;  // CandidateLabel(exeSha1)
+    bool assumeUnknown = false;    // DD_LAYOUT_ASSUME_UNKNOWN=1（已知版本按未知版本处理的测试开关）
+};
+
+struct CandidateDecision {
+    bool active = false;             // 三个条件都满足：按候选版本运行
+    std::string label;               // 候选的版本名
+    std::string record;              // 用到的那条记录（说明文字）
+    std::vector<std::string> ignored;  // 没生效时每个不满足的条件一条（设了开关才有）
+};
+
+// 候选开关的判定（纯函数，单元测试直接调）。三个条件同时满足才生效：
+//   1. 开关的值等于 exeSha1（不区分大小写）；
+//   2. exePath 和 finalExePath 都是测试目录里的 exe（IsTestRigExe；finalExePath 取不到也算不满足）；
+//   3. 构建里有这个 SHA1 的候选记录：DD_CANDIDATE_BUILD。DD_LAYOUT_ASSUME_UNKNOWN=1 时已知版本的 DD_KNOWN_BUILD 也算
+//      （在已知版本上模拟「未知版本被当作候选运行」；这时候选模式的停用开关和不带开关时的已知版本相同，不会更宽）。
+// 已知版本、没有 ASSUME_UNKNOWN 时开关没有意义，按不满足处理（照旧是已知版本）
+CandidateDecision DecideCandidate(const CandidateInput& in);
+
 }  // namespace ddc::game

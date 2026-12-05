@@ -1,13 +1,23 @@
 // test_events：订阅全部主题并记录每种事件的首次收到（线程、字段值），
 // 战斗中把英雄受到的伤害减半、取消压力效果，并记录前后 HP/压力，让日志能判断修改是否真的生效。
 // 日志：DDModLoader\log\test_events.log
+//
+// U1 修复 FE（审核 C 的阻断 1）：DDCore 按候选版本运行时（layout_mode 是 candidate，ADR 0036「候选版本」），对 native.* 和 query.*
+// 负载里没有静态依据的字段（layout.inc 的 Ev*、Qy*）做合理性检查，每个字段每种检查写一条结构化记录（LAYOUT-RECORD，格式见
+// layout_record.h、core/src/candidate.h）：英雄指针要能转成名册里的英雄句柄（虚表是 HeroVtable），别的指针可读、按 8 字节对齐，
+// 整数在按字段含义定的范围里，浮点数是有限值，字符串在容量（*_cap）里以 0 结尾、可打印。bool 字段的原始字节由 DDCore 自己查
+// （SDK 只给出 bool 值）。
+
+#include "layout_record.h"
 
 #include <dd/dd.hpp>
 
 #include <windows.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -30,6 +40,137 @@ struct TopicState {
 static std::vector<TopicState*> g_topics;
 static int g_requested = 0;
 static int g_subscribed = 0;
+
+// ---- 候选版本的核对记录（U1 修复 FE）----
+
+static layoutrec::Recorder g_records;
+
+static bool Readable(const void* p, std::size_t n)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!p || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    return static_cast<const std::uint8_t*>(p) + n <= static_cast<const std::uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+static bool EndsWith(const std::string& text, const char* suffix)
+{
+    const std::size_t n = std::strlen(suffix);
+    return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
+}
+
+// 整数字段的合理范围（按字段名）：id、guid 是非负的小数，类型、序号是小的枚举值，其余（数量、差值）绝对值有限
+static bool IntPlausible(const std::string& field, long long v, std::string* rule)
+{
+    if (field == "damage_type" || field == "source_type" || field == "kind" || field == "skill_index" || field == "currency") {
+        *rule = "-1..255";
+        return v >= -1 && v < 256;
+    }
+    if (EndsWith(field, "_id") || field == "monster_guid" || field == "source_id" || field == "attacker_id") {
+        *rule = "0..0xFFFFFFFF 里的小数（< 10000000）";
+        return v >= 0 && v < 10000000;
+    }
+    *rule = "绝对值 < 10000000";
+    return v > -10000000 && v < 10000000;
+}
+
+static bool FloatPlausible(const std::string& field, double v, std::string* rule)
+{
+    if (!std::isfinite(v)) {
+        *rule = "有限值";
+        return false;
+    }
+    if (field.rfind("torch", 0) == 0 || field == "light") {
+        *rule = "0..200（火把亮度）";
+        return v >= 0.0 && v <= 200.0;
+    }
+    *rule = "有限值、绝对值 < 100000";
+    return v > -100000.0 && v < 100000.0;
+}
+
+// native.<类名> / query.<类名> 的字段 -> 清单项 Ev<类名去掉 Event>_<字段> / Qy<类名去掉 Query>_<字段>
+static std::string ItemOf(const std::string& topic, const char* field)
+{
+    const bool native = topic.rfind("native.", 0) == 0;
+    const bool query = topic.rfind("query.", 0) == 0;
+    if (!native && !query) {
+        return {};
+    }
+    std::string base = topic.substr(native ? 7 : 6);
+    const char* suffix = native ? "Event" : "Query";
+    if (EndsWith(base, suffix)) {
+        base.resize(base.size() - std::strlen(suffix));
+    }
+    const std::string item = std::string(native ? "Ev" : "Qy") + base + "_" + field;
+    return ddc::game::check::FindItem(item) >= 0 ? item : std::string();
+}
+
+static void CheckPayload(DDEvent* ev, const TopicState& state)
+{
+    const auto& events = g_dd.events();
+    for (const auto& field : state.fields) {
+        const std::string item = ItemOf(state.name, field.name);
+        if (item.empty()) {
+            continue;
+        }
+        char text[300];
+        switch (field.type) {
+        case DD_FIELD_INT: {
+            const long long v = static_cast<long long>(events.get_int(ev, field.name));
+            std::string rule;
+            const bool ok = IntPlausible(field.name, v, &rule);
+            std::snprintf(text, sizeof(text), "%s.%s=%lld，范围 %s", state.name.c_str(), field.name, v, rule.c_str());
+            g_records.Record(item.c_str(), "int_range", text, ok);
+            break;
+        }
+        case DD_FIELD_FLOAT: {
+            const double v = events.get_float(ev, field.name);
+            std::string rule;
+            const bool ok = FloatPlausible(field.name, v, &rule);
+            std::snprintf(text, sizeof(text), "%s.%s=%g，范围 %s", state.name.c_str(), field.name, v, rule.c_str());
+            g_records.Record(item.c_str(), "float_range", text, ok);
+            break;
+        }
+        case DD_FIELD_STRING: {
+            const char* v = events.get_string(ev, field.name);
+            const int cap = ddc::game::check::FindItem(item + "_cap");
+            const std::size_t capacity = cap >= 0 ? static_cast<std::size_t>(ddc::game::check::Items()[static_cast<std::size_t>(cap)].value) : 0x40;
+            const std::size_t length = v ? strnlen(v, capacity) : capacity;
+            bool printable = v && length > 0 && length < capacity;
+            for (std::size_t i = 0; printable && i < length; ++i) {
+                printable = static_cast<unsigned char>(v[i]) >= 0x20 && v[i] != 0x7F;
+            }
+            std::snprintf(text, sizeof(text), "%s.%s='%.80s'，长度 %zu，容量 0x%zX", state.name.c_str(), field.name, v ? v : "", length, capacity);
+            g_records.Record(item.c_str(), "string_terminated", text, printable);
+            if (cap >= 0) {
+                g_records.Record((item + "_cap").c_str(), "string_terminated", text, printable);
+            }
+            break;
+        }
+        case DD_FIELD_POINTER: {
+            void* v = events.get_pointer(ev, field.name);
+            const bool readable = Readable(v, 16) && (reinterpret_cast<std::uintptr_t>(v) & 7) == 0;
+            if (std::strcmp(field.name, "hero") == 0) {
+                // 英雄指针：要能转成名册里的英雄句柄（game.actor_from_pointer 核对虚表是 HeroVtable、在名册里）
+                DDActorRef ref{};
+                ref.size = sizeof(ref);
+                const auto* game = g_records.Game();
+                const bool hero = readable && game && game->actor_from_pointer(v, &ref) && ref.kind == DD_ACTOR_HERO;
+                std::snprintf(text, sizeof(text), "%s.%s=%p，%s", state.name.c_str(), field.name, v,
+                    hero ? "是名册里的英雄（虚表是 HeroVtable）" : "不是名册里的英雄");
+                g_records.Record(item.c_str(), "ptr_is_roster_hero", text, hero);
+            } else {
+                std::snprintf(text, sizeof(text), "%s.%s=%p，%s", state.name.c_str(), field.name, v, readable ? "可读、按 8 字节对齐" : "不可读或没对齐");
+                g_records.Record(item.c_str(), "ptr_readable", text, readable);
+            }
+            break;
+        }
+        default:
+            break;  // bool：原始字节由 DDCore 查（bool_byte_0_or_1）
+        }
+    }
+}
 
 static const char* KindText(uint32_t kind)
 {
@@ -82,6 +223,9 @@ static void CountEvent(DDEvent* ev, TopicState& state, const char* tag)
 {
     const auto& events = g_dd.events();
     ++state.count;
+    if (g_records.Active() && state.count <= 16) {
+        CheckPayload(ev, state);
+    }
     const auto flags = events.flags(ev);
     if (flags & DD_EVENT_F_DEFERRED) {
         ++state.deferred;
@@ -378,6 +522,14 @@ DD_EXPORT bool DD_CALL DDPlugin_Load(const DDApi* api)
         return false;
     }
     g_mainThread = GetCurrentThreadId();
+    {
+        std::string why;
+        if (g_records.Init(g_dd, "test_events", &why)) {
+            g_dd.log().info("候选版本：对 native.*、query.* 负载里没有静态依据的字段写结构化核对记录（LAYOUT-RECORD）");
+        } else {
+            g_dd.log().info("不写候选版本的核对记录：{}", why);
+        }
+    }
     SubscribeAll();
     CustomTopicTest();
     // 派发中取消自己的订阅（用 lifecycle 的 Tick 驱动太早，这里用 app.tick）

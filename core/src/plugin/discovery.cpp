@@ -1,5 +1,6 @@
 #include "discovery.h"
 
+#include "../../../common/dll_config.h"
 #include "../../../common/pe_exports.h"
 
 #include <windows.h>
@@ -26,14 +27,7 @@ std::wstring Lower(std::wstring text)
     return text;
 }
 
-std::wstring NormalizePath(std::wstring path)
-{
-    path = Lower(std::move(path));
-    std::replace(path.begin(), path.end(), L'/', L'\\');
-    return path;
-}
-
-std::unordered_map<std::wstring, bool> g_config;
+dd::common::DllConfig g_config;
 
 bool DirectoryExists(const std::wstring& path)
 {
@@ -80,9 +74,10 @@ struct Scanner {
                     result.notes.push_back(L"跳过（前置目录已有同名 DLL）-> " + fullPath);
                     continue;
                 }
-                bool isNew = false;
-                if (!DllEnabled(fullPath, isNew)) {
-                    result.notes.push_back(L"跳过（配置已禁用）-> " + fullPath);
+                bool listed = false;
+                if (!dd::common::DllConfigEnabled(g_config, fullPath, listed)) {
+                    result.notes.push_back(listed ? L"跳过（配置已禁用）-> " + fullPath
+                                                  : L"跳过（未在 GUI 中启用）-> " + fullPath);
                     continue;
                 }
             }
@@ -141,45 +136,12 @@ bool IsExcludedDllName(const std::wstring& lowerName)
     return kExcluded.count(lowerName) > 0;
 }
 
-void LoadDllConfig(const std::wstring& path)
-{
-    g_config.clear();
-    FILE* file = nullptr;
-    _wfopen_s(&file, path.c_str(), L"r, ccs=UTF-8");
-    if (!file) {
-        return;
-    }
-    wchar_t line[4096];
-    while (fgetws(line, 4096, file)) {
-        std::wstring s = line;
-        while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r')) {
-            s.pop_back();
-        }
-        if (s.size() < 3 || s[1] != L'|') {
-            continue;
-        }
-        g_config[NormalizePath(s.substr(2))] = (s[0] == L'1');
-    }
-    fclose(file);
-}
-
-bool DllEnabled(const std::wstring& fullPath, bool& isNew)
-{
-    const auto it = g_config.find(NormalizePath(fullPath));
-    if (it != g_config.end()) {
-        isNew = false;
-        return it->second;
-    }
-    isNew = true;
-    return true;
-}
-
 DiscoveryResult DiscoverPlugins(const std::wstring& gameRoot)
 {
     DiscoveryResult result;
     Scanner scanner{ result };
 
-    LoadDllConfig(gameRoot + L"\\DDModLoader\\cfg\\DDModLoader.cfg");
+    dd::common::LoadDllConfig(gameRoot + L"\\DDModLoader\\cfg\\DDModLoader.cfg", g_config);
 
     const std::wstring mods = gameRoot + L"\\mods";
     const std::wstring forced = mods + L"\\" + kForceFolder;

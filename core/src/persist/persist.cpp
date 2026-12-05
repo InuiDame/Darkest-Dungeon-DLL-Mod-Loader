@@ -1,5 +1,6 @@
 #include "persist.h"
 
+#include "../candidate.h"
 #include "../game/layout.h"
 
 #include <algorithm>
@@ -90,6 +91,36 @@ void ReadProfileDevice(void* const volatile* sm, char* out, std::size_t cap)
         return;
     }
     SafeString(reinterpret_cast<const char*>(device + kStorageDeviceName), out, (std::min)(cap, kStorageDeviceNameCap));
+    if (cand::Active() && cap >= kStorageDeviceNameCap) {
+        // 候选版本的核对记录（U1 修复 FE）：设备名在 char[0x80] 里以 0 结尾、是可打印的 ASCII（StorageDeviceNameCap）
+        const std::size_t length = strnlen(out, kStorageDeviceNameCap);
+        bool printable = length > 0 && length + 1 < kStorageDeviceNameCap;
+        for (std::size_t i = 0; printable && i < length; ++i) {
+            printable = out[i] >= 0x20 && out[i] < 0x7F;
+        }
+        cand::Record("StorageDeviceNameCap", "device_name_terminated", "设备名 '" + std::string(out) + "'，长度 " + std::to_string(length), printable);
+    }
+}
+
+// 候选版本的核对记录（U1 修复 FE）：参数里的字符串指针可读、以 0 结尾、可打印
+bool CandText(const char* text, std::size_t cap)
+{
+    if (!text) {
+        return false;
+    }
+    __try {
+        for (std::size_t i = 0; i < cap; ++i) {
+            if (text[i] == 0) {
+                return i > 0;
+            }
+            if (static_cast<unsigned char>(text[i]) < 0x20) {
+                return false;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 const char* Basename(const char* path)
@@ -847,6 +878,12 @@ void* QueueWriteDetour(void* sm, void* handle, const char* dev, const char* file
         } catch (...) {
         }
     }
+    if (cand::Active()) {
+        // 9 个参数（ProtoStorageQueueWrite）：第 3、4 个是设备名和文件名，第 5、6 个是缓冲和大小（低 32 位）
+        const bool ok = CandText(dev, 0x80) && CandText(file, 0x110) && buffer && ArgU32(size) > 0 && ArgU32(size) < 0x4000000;
+        cand::Record("ProtoStorageQueueWrite", "write_args_plausible",
+            ok ? std::string("设备 ") + dev + "，文件 " + file + "，大小 " + std::to_string(ArgU32(size)) : "参数不像设备名、文件名和缓冲", ok);
+    }
     return g_origWrite(sm, handle, dev, file, buffer, size, p7, p8, p9);
 }
 
@@ -854,6 +891,13 @@ void* QueueWriteDetour(void* sm, void* handle, const char* dev, const char* file
 std::uint64_t ReadFileDetour(void* sm, const char* dev, const char* path, void* buffer, std::uint64_t size, std::uint64_t decrypt)
 {
     const std::uint64_t result = g_origRead(sm, dev, path, buffer, size, decrypt);
+    if (cand::Active()) {
+        // 6 个参数（ProtoStorageReadFile）：设备名、路径是字符串，返回的字节数不超过容量（低 32 位）
+        const bool ok = CandText(dev, 0x80) && CandText(path, 0x110) && ArgU32(result) <= ArgU32(size);
+        cand::Record("ProtoStorageReadFile", "read_returns_within_capacity",
+            ok ? std::string("设备 ") + dev + "，路径 " + path + "，读到 " + std::to_string(ArgU32(result)) + "/" + std::to_string(ArgU32(size)) + " 字节"
+               : "参数或返回值不合理", ok);
+    }
     if (auto* impl = g_impl) {
         try {
             impl->ObserveRead(dev, path, buffer, (std::min)(ArgU32(result), ArgU32(size)));
@@ -866,6 +910,8 @@ std::uint64_t ReadFileDetour(void* sm, const char* dev, const char* path, void* 
 std::uint64_t BackupDetour(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d)
 {
     const std::uint64_t result = g_origBackup(a, b, c, d);
+    // 原样转发 4 个整数寄存器（ProtoSaveSlotBackup）：只看得到原函数返回了，弱证据（records.py 的 COVERAGE 标成 weak）
+    cand::Record("ProtoSaveSlotBackup", "returned_on_main_thread", "选存档槽复制 backup 的函数经 detour 返回", true);
     if (auto* impl = g_impl) {
         try {
             if (impl->IsMain()) {
@@ -894,6 +940,8 @@ std::uint64_t BackupDetour(std::uint64_t a, std::uint64_t b, std::uint64_t c, st
 
 std::uint64_t ShutdownDetour(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d)
 {
+    // 原样转发 4 个整数寄存器（ProtoAppShutdown）：退到桌面经过 detour，弱证据（之后进程退出，看不到返回）
+    cand::Record("ProtoAppShutdown", "entered_on_exit", "退到桌面经过 detour", true);
     if (auto* impl = g_impl) {
         try {
             if (impl->IsMain()) {

@@ -12,6 +12,14 @@ tests/layout_compare/make_mutants.py 生成）和 build/u1d/mut/ 下 selftest �
   特征码  命中次数、命中位置、解析结果、候选、状态（ok / fail）
   依据    每条 DD_EVIDENCE（按 清单项 + 同一项里的序号 对齐，含特征码的同一性依据）的 status、hit、captured，
           另外比较 origin、expected、命中次数
+  组      组级结论（U1 修复 FD，审核 B 的阻断 2）：verify 的 groups 和 C++ 的 groups 逐组比较 status 和 triggers（格式
+          {组: {"status": "ok"/"fail", "triggers": [不成立的成员]}}，组的集合也要相同）；另外核对 C++ 按已知版本和未知版本
+          （U1 修复 FE，审核 C 的应修 2）生成的停用开关都覆盖了每个不成立的组里全部成员的依赖表（清单项都算；特征码只算 C++ 判
+          成立的，失效的特征码 DDCore 不用它的地址、不另停依赖表）：词汇里的能力要停用（check、loader 除外），topic: 要有整条
+          停用的规则
+  成员表  C++ 展开的 DD_GROUP 成员表和 Python 解析的清单逐组、逐项相同（U1 修复 FE，审核 C 的应修 3）
+  扣下    C++ 不给地址的特征码（dd_layout_compare 的 withheld，和 game::Resolve 同一个 check::UsableSignatures）等于按 verify
+          的结论推出的集合：特征码成立，并且同一性依据不成立或所在的组不成立（U1 修复 FE，审核 C 应修 3 的 K4）
 「Python 独有的检查」单列，不算不一致：
   - 特征码的静态检查（sigs.py 的类别 static：HOOK 偷取范围的指令、偷取不在指令边界、函数内跳进偷取范围的分支、hooks.md
     的重叠、偷取不到 5 字节，以及 DD_ENTRY 和入口字节的比较，运行时入口可能已被旧式 DLL 改过）。某条特征码失效的原因
@@ -127,6 +135,105 @@ def classify_sigs(py_sigs, cpp_sigs):
     return static_only, mismatches
 
 
+def compare_groups(py_groups, cpp_groups):
+    """组级结论逐组比较（U1 修复 FD）。返回不一致的说明。"""
+    if py_groups is None:
+        return ["verify 的 JSON 没有组级结论（groups）"]
+    if cpp_groups is None:
+        return ["C++ 的 JSON 没有组级结论（groups），dd_layout_compare 要用 U1 修复 FD 之后的源码重新构建"]
+    mismatches = []
+    if set(py_groups) != set(cpp_groups):
+        only_py, only_cpp = sorted(set(py_groups) - set(cpp_groups)), sorted(set(cpp_groups) - set(py_groups))
+        mismatches.append(f"组的集合不同：只在 Python {only_py[:6]}，只在 C++ {only_cpp[:6]}")
+    for gid in sorted(set(py_groups) & set(cpp_groups)):
+        p, c = py_groups[gid], cpp_groups[gid]
+        if p.get("status") != c.get("status") or list(p.get("triggers", [])) != list(c.get("triggers", [])):
+            mismatches.append(f"组 {gid}：Python {p.get('status')} {p.get('triggers')} / C++ {c.get('status')} {c.get('triggers')}")
+    return mismatches
+
+
+def gate_covers_groups(py, cpp, mode="known"):
+    """C++ 按已知版本（mode="known"）或未知版本（"unknown"）生成的停用开关是否覆盖了每个不成立的组里全部成员的依赖表（规则见
+    文件开头）。U1 修复 FE（审核 C 的应修 2）：原来只查已知版本，组规则改成只在已知版本上跑时对照测试抓不到。返回缺口的说明。"""
+    gate = cpp.get("gate", {}).get(mode, {})
+    off = set(gate.get("off", {}))
+    full_topics = {t["pattern"] for t in gate.get("topics", []) if not t["write_only"]}
+    gaps = []
+    label = "" if mode == "known" else "（未知版本）"
+    for gid, g in (cpp.get("groups") or {}).items():
+        if g.get("status") != "fail":
+            continue
+        for member in g.get("members", []):
+            if member in py.get("layout", {}):
+                deps = py["layout"][member]["deps"]
+            elif member in py.get("sigs", {}):
+                if cpp["sigs"].get(member, {}).get("status") != "ok":
+                    continue
+                deps = py["sigs"][member]["deps"]
+            else:
+                gaps.append(f"组 {gid} 的成员 {member} 在 verify 的 JSON 里没有")
+                continue
+            for word in deps:
+                if word in ("check", "loader"):
+                    continue
+                if word.startswith("topic:"):
+                    if word[6:] not in full_topics:
+                        gaps.append(f"组 {gid} 不成立{label}，成员 {member} 的 {word} 没有整条停用")
+                elif word not in off:
+                    gaps.append(f"组 {gid} 不成立{label}，成员 {member} 依赖的 {word} 没有停用")
+    return gaps
+
+
+def manifest_groups(tree=None):
+    """清单里的组和成员（U1 修复 FE，审核 C 应修 3：C++ 展开 DD_GROUP 的成员表要和 Python 解析的逐项相同）。按需导入 ddupdate。"""
+    sys.path.insert(0, str(TOOLS))
+    from ddupdate import manifest as manifest_mod  # noqa: PLC0415 - 脚本单独运行时也能用
+    if tree:
+        game = Path(tree) / "core" / "src" / "game"
+        m = manifest_mod.load(str(game / "signatures.inc"), str(game / "layout.inc"))
+    else:
+        m = manifest_mod.load()
+    return {gid: list(g.members) for gid, g in m.groups.items()}
+
+
+def compare_members(groups, cpp_groups):
+    """C++ 的组成员表和清单逐组、逐项比较（顺序也要相同）。返回不一致的说明。"""
+    if cpp_groups is None:
+        return ["C++ 的 JSON 没有组级结论（groups）"]
+    out = []
+    for gid in sorted(set(groups) | set(cpp_groups)):
+        want, got = groups.get(gid), (cpp_groups.get(gid) or {}).get("members")
+        if want is None or got is None:
+            out.append(f"组 {gid}：只在 {'C++' if want is None else 'Python'} 的成员表里")
+        elif list(want) != list(got):
+            out.append(f"组 {gid} 的成员：Python {want[:6]}… / C++ {got[:6]}…（{len(want)} / {len(got)} 个）")
+    return out
+
+
+def expected_withheld(py, groups):
+    """按 verify 的结论算出 DDCore 应当扣下（自己成立、不给地址）的特征码（U1 修复 FE，审核 C 应修 3 的 K4）：特征码成立，并且
+    同一性依据不成立、或者它所在的组不成立（verify 的 groups，成员表 groups 来自清单）。和 check::UsableSignatures 同义。"""
+    sigs = py.get("sigs", {})
+    out = set()
+    for sid, rec in sigs.items():
+        if rec.get("status") == "ok" and any(ev.get("status") != "ok" for ev in py.get("identity", {}).get(sid, {}).get("evidence", [])):
+            out.add(sid)
+    for gid, g in (py.get("groups") or {}).items():
+        if g.get("status") == "fail":
+            out |= {m for m in groups.get(gid, []) if sigs.get(m, {}).get("status") == "ok"}
+    return out
+
+
+def compare_withheld(py, cpp, groups):
+    """C++ 扣下的特征码（dd_layout_compare 的 withheld）和按 verify 的结论算出的是否相同。返回不一致的说明。"""
+    if "withheld" not in cpp:
+        return ["C++ 的 JSON 没有 withheld，dd_layout_compare 要用 U1 修复 FE 之后的源码重新构建"]
+    want, got = expected_withheld(py, groups), set(cpp["withheld"])
+    if want != got:
+        return [f"扣下的特征码：Python 应为 {sorted(want)}，C++ {sorted(got)}"]
+    return []
+
+
 def self_check():
     """分类规则的自检（不需要 dd_layout_compare）：返回问题列表，空表示通过。"""
     base = {"hits": 1, "hit": 0x100, "resolved": 0x200, "candidates": []}
@@ -157,10 +264,59 @@ def self_check():
         got = "static" if static_only else ("mismatch" if mismatches else "same")
         if got != want:
             problems.append(f"{text}：分类成 {got}，预期 {want}")
+    # 组级结论（U1 修复 FD）：C++ 少了组规则、少报或多报一个不成立的成员、没有输出组级结论时都必须报不一致
+    ok_g = {"A": {"status": "ok", "triggers": []}, "B": {"status": "fail", "triggers": ["X"]}}
+    group_cases = [
+        ("两边相同", ok_g, {"A": {"status": "ok", "triggers": [], "members": ["P"]},
+                            "B": {"status": "fail", "triggers": ["X"], "members": ["X", "Y"]}}, False),
+        ("C++ 没有组规则（全部成立）", ok_g, {"A": {"status": "ok", "triggers": []}, "B": {"status": "ok", "triggers": []}}, True),
+        ("C++ 多报一个成员", ok_g, {"A": {"status": "ok", "triggers": []}, "B": {"status": "fail", "triggers": ["X", "Y"]}}, True),
+        ("C++ 少一个组", ok_g, {"B": {"status": "fail", "triggers": ["X"]}}, True),
+        ("C++ 没有输出组级结论", ok_g, None, True),
+    ]
+    for text, p, c, want in group_cases:
+        got = bool(compare_groups(p, c))
+        if got != want:
+            problems.append(f"组级结论 {text}：{'报' if got else '没报'}不一致，预期{'报' if want else '不报'}")
+    # 停用开关的覆盖：组不成立时成员的依赖表要停
+    py = {"layout": {"X": {"deps": ["combat.buff_add"]}, "Y": {"deps": ["game.actor", "topic:buff.*", "check"]}}, "sigs": {}}
+    cpp = {"sigs": {}, "groups": {"B": {"status": "fail", "triggers": ["X"], "members": ["X", "Y"]}},
+           "gate": {"known": {"off": {"combat.buff_add": "", "game.actor": ""},
+                              "topics": [{"pattern": "buff.*", "write_only": False}]}}}
+    if gate_covers_groups(py, cpp):
+        problems.append(f"停用开关覆盖了组里全部依赖时报了缺口：{gate_covers_groups(py, cpp)}")
+    cpp["gate"]["known"]["topics"] = [{"pattern": "buff.*", "write_only": True}]
+    cpp["gate"]["known"]["off"].pop("game.actor")
+    if len(gate_covers_groups(py, cpp)) != 2:
+        problems.append(f"组里成员的依赖没停（game.actor、buff.* 只停写）时应当报 2 处缺口：{gate_covers_groups(py, cpp)}")
+    # U1 修复 FE（审核 C 的应修 2）：未知版本的停用开关同样要覆盖。已知版本覆盖完整、未知版本漏了组规则时必须报缺口
+    cpp["gate"] = {"known": {"off": {"combat.buff_add": "", "game.actor": ""}, "topics": [{"pattern": "buff.*", "write_only": False}]},
+                   "unknown": {"off": {"combat.buff_add": ""}, "topics": [{"pattern": "buff.*", "write_only": True}]}}
+    if gate_covers_groups(py, cpp, "known") or len(gate_covers_groups(py, cpp, "unknown")) != 2:
+        problems.append(f"未知版本的停用开关漏了组规则时应当报 2 处缺口：{gate_covers_groups(py, cpp, 'unknown')}")
+    # 组成员表（审核 C 的应修 3）：C++ 丢掉一个成员、换了顺序、少一个组都要报
+    want = {"B": ["X", "Y"], "C": ["P", "Q"]}
+    for text, got, expect in (("相同", {"B": {"members": ["X", "Y"]}, "C": {"members": ["P", "Q"]}}, False),
+                              ("丢掉最后一个成员", {"B": {"members": ["X"]}, "C": {"members": ["P", "Q"]}}, True),
+                              ("顺序不同", {"B": {"members": ["Y", "X"]}, "C": {"members": ["P", "Q"]}}, True),
+                              ("少一个组", {"B": {"members": ["X", "Y"]}}, True)):
+        if bool(compare_members(want, got)) != expect:
+            problems.append(f"组成员表 {text}：{'报' if not expect else '没报'}了不一致")
+    # 被扣下的特征码（审核 C 应修 3 的 K4）：组不成立时组里成立的特征码要扣下；同一性依据不成立的也扣下；C++ 没扣、多扣都要报
+    py = {"sigs": {"S1": {"status": "ok"}, "S2": {"status": "ok"}, "S3": {"status": "fail"}, "S4": {"status": "ok"}},
+          "identity": {"S4": {"evidence": [{"status": "fail"}]}},
+          "groups": {"G": {"status": "fail", "triggers": ["S3"]}, "H": {"status": "ok", "triggers": []}}}
+    groups = {"G": ["S1", "S3", "I1"], "H": ["S2"]}
+    for text, got, expect in (("相同", {"S1": "", "S4": ""}, False), ("C++ 没扣组里的", {"S4": ""}, True),
+                              ("C++ 多扣了组外的", {"S1": "", "S2": "", "S4": ""}, True), ("C++ 没扣同一性不成立的", {"S1": ""}, True),
+                              ("C++ 没有输出", None, True)):
+        result = compare_withheld(py, {} if got is None else {"withheld": got}, groups)
+        if bool(result) != expect:
+            problems.append(f"被扣下的特征码 {text}：{'报' if not expect else '没报'}了不一致（{result}）")
     return problems
 
 
-def compare_one(tag, exe, binary, out_dir, repeat, w, tree=None):
+def compare_one(tag, exe, binary, out_dir, repeat, w, tree=None, groups=None):
     name = tag.replace("/", "_")
     py, code = run_verify(exe, out_dir / f"{name}.verify.json", tree)
     cpp, summary = run_cpp(binary, exe, out_dir / f"{name}.cpp.json", [], repeat)
@@ -211,7 +367,26 @@ def compare_one(tag, exe, binary, out_dir, repeat, w, tree=None):
     if len(not_ok) > 40:
         w(f"     ……另有 {len(not_ok) - 40} 条\n")
 
-    # C++ 的清单项结论和停用开关（只报告，不比较：Python 没有运行时策略）
+    # 组级结论（U1 修复 FD）：逐组比较，再核对 C++ 的停用开关覆盖了不成立的组里全部成员的依赖表
+    group_mismatches = compare_groups(py.get("groups"), cpp.get("groups"))
+    mismatches += group_mismatches
+    cpp_groups = cpp.get("groups") or {}
+    failed = [gid for gid, g in cpp_groups.items() if g.get("status") == "fail"]
+    w(f"   组级结论 {len(cpp_groups)} 个组逐组比较：不成立 {len(failed)}"
+      + (f"（{'；'.join(gid + ' ← ' + ', '.join(cpp_groups[gid]['triggers'][:6]) for gid in failed[:8])}"
+         f"{' …' if len(failed) > 8 else ''}）" if failed else "") + "\n")
+    gaps = (gate_covers_groups(py, cpp, "known") + gate_covers_groups(py, cpp, "unknown")) if not group_mismatches else []
+    mismatches += gaps
+    # U1 修复 FE（审核 C 的应修 3）：组成员表逐项对照；被扣下的特征码（game::Resolve 不给地址的）和 verify 的结论推出的相同
+    groups = groups if groups is not None else manifest_groups(tree)
+    member_mismatches = compare_members(groups, cpp.get("groups"))
+    mismatches += member_mismatches
+    withheld_mismatches = compare_withheld(py, cpp, groups)
+    mismatches += withheld_mismatches
+    w(f"   组成员表 {len(groups)} 个组逐项对照：{'一致' if not member_mismatches else '不一致'}；被扣下的特征码 "
+      f"{sorted(cpp.get('withheld', {})) or '无'}{'' if not withheld_mismatches else '（和 verify 推出的不一致）'}\n")
+
+    # C++ 的清单项结论和停用开关（只报告：Python 没有运行时策略；组不成立时的停用范围上面已经核对）
     states = {}
     for state in cpp["items"].values():
         states[state] = states.get(state, 0) + 1
@@ -264,9 +439,10 @@ def main(argv=None):
         lines.append(text)
 
     results = []
+    groups = manifest_groups(args.tree)
     for tag, path in exes:
         try:
-            ok, _cpp = compare_one(tag, path, binary, out_dir, args.repeat, w, args.tree)
+            ok, _cpp = compare_one(tag, path, binary, out_dir, args.repeat, w, args.tree, groups)
         except RuntimeError as e:
             w(f"== {tag}：{e}\n")
             return 3

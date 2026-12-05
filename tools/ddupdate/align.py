@@ -105,6 +105,69 @@ def locate_in_pattern(pattern, cs, offset, entry=None):
     return None
 
 
+def tail_anchor(pattern, at, cs):
+    """依据的捕获字节之后有没有锚（U1 修复 FC，审核 B 的阻断 3）。合格返回 None，否则返回原因。两条要求：
+      1. 读取位置所在的指令后面，模式里至少还有一条完整的指令，它的第一个字节不是通配（下一条指令作锚）。
+      2. 要读的指令处在一串形状相同的指令里（相邻的同一种指令，或者两条一组交替重复，例如逐字段复制的 load/store、
+         整段清零的一串 mov [rcx+X],rdx）时，模式要一直写到这串结束，再带上后面第一条形状不同的指令（界标）。否则结构
+         在这串里多出一项时，模式照样命中，读到的是错开一格的字段：审核 B 的 result_ptr8 里结果对象在 +8 插入一个指针，
+         清零多一条 mov [rcx+20h],rdx，原来的模式停在 +18 那条，照样唯一命中，读到 +8。
+    形状按 fingerprint.token（助记符和操作数种类、宽度，不含寄存器编号和位移的值）。"""
+    found = locate_in_pattern(pattern, cs, at)
+    if found is None:
+        return "读取位置不在模式里的完整指令上"
+    k = found[0]
+    _lead, insns = decode_pattern(pattern, cs)
+    values = _pattern_values(pattern)
+    if k + 1 >= len(insns):
+        return "要读的指令是模式里的最后一条，后面没有指令作锚（要带上下一条指令）"
+    if values[insns[k + 1].address] is None:
+        return "要读的指令后面那条指令的第一个字节是通配，作不了锚"
+    toks = [token(ins) for ins in insns]
+    end, what = run_end(toks, k)
+    if end >= len(toks) - 1 and what:
+        return f"要读的指令在一串形状相同的指令（{what}）里，这一串一直到模式结尾，后面没有形状不同的界标"
+    return None
+
+
+def run_end(toks, k):
+    """toks 里第 k 条所在的「一串形状相同的指令」（周期 1：同一种指令相邻；周期 2：两条一组交替重复）的最后一条的下标，
+    和这一串的形状说明；k 不在任何一串里时返回 (k, None)。"""
+    n = len(toks)
+    for p in (1, 2):
+        if not ((k - p >= 0 and toks[k - p] == toks[k]) or (k + p < n and toks[k + p] == toks[k])):
+            continue
+        # 这一串的起点：往前每条都和隔 p 条的那条形状相同
+        s = k
+        while s - p >= 0 and toks[s - p] == toks[s]:
+            s -= p
+        j = max(k + 1, s + p)
+        while j < n and toks[j] == toks[j - p]:
+            j += 1
+        return j - 1, (toks[k] if p == 1 else f"{toks[s]} / {toks[s + 1]}")
+    return k, None
+
+
+def code_tail_anchor(image, cs, pattern, at, hit):
+    """tail_anchor 的「看实际代码」版（U1 修复 FC，审核 B 的阻断 3）：模式只看自己的字节，看不出要读的指令所在的那一串在
+    模式结尾之后还在继续（审核 A 的 B1 那种只带一对复制的模式「8B 42 ?? 89 41 44」，在模式里看不出它处在一串复制中间）。
+    这里按命中位置解码实际代码：要读的指令所在的一串形状相同的指令，最后一条要落在模式里（模式写到了这一串的结尾），否则
+    返回原因。verify 在每个 exe 上对唯一命中的依据做这一条。"""
+    length = len(pattern.split())
+    insns = list(cs.disasm(image.bytes_at(hit, length + 64), hit))
+    k = next((i for i, ins in enumerate(insns) if ins.address <= hit + at < ins.address + ins.size), None)
+    if k is None:
+        # U1 修复 FF（审核 C 备注 3）：原来解码不到要读的指令时返回 None，按「有锚」通过（给不出结论当通过的最后一处）
+        return "从命中位置解码不到要读的那条指令（模式和实际代码的指令边界对不上），看不出这一串在哪里结束"
+    inside = max((i for i, ins in enumerate(insns) if ins.address + ins.size <= hit + length), default=-1)
+    toks = [token(ins) for ins in insns]
+    end, what = run_end(toks, k)
+    if what and end > inside:
+        return (f"要读的指令在一串形状相同的指令（{what}）里，这个 exe 里这一串在模式结尾之后还有 {end - inside} 条，模式要写到这一串"
+                "结束、再带上后面第一条形状不同的指令")
+    return None
+
+
 def unique_positions(seq, sub):
     """sub 在 seq 里出现的全部位置（列表比较，给基线没有 anchor 时用）。"""
     n = len(sub)

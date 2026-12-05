@@ -4,9 +4,11 @@
         [--sigs 特征码文件 [--layout 布局清单]] [--baseline 基线.json ...] [--tree 源码目录]
     python -B DD.ModLoader/tools/dd_update.py baseline [exe ...] [--out 目录] [--sigs 特征码文件 [--layout 布局清单]]
     python -B DD.ModLoader/tools/dd_update.py simstats [--a exe] [--b exe] [--pairs N] [--seed S] [--json 输出.json]
-    python -B DD.ModLoader/tools/dd_update.py repair --exe 新exe [--baseline 基线.json] [--apply] [--tree 源码目录]
+    python -B DD.ModLoader/tools/dd_update.py repair --exe 新exe [--baseline 基线.json] [--apply --label 版本名] [--tree 源码目录]
         [--sigs 特征码文件 [--layout 布局清单]] [--out 目录] [--min-confidence high|medium] [--old-exe 旧exe]
     python -B DD.ModLoader/tools/dd_update.py accept --exe 新exe [--label 版本名] [--replace] [--tree 源码目录]
+        [--confirm-template 文件 | --confirm 文件] [--allow-optional] [--yes（只给副本）]
+    python -B DD.ModLoader/tools/dd_update.py audit tools/baseline/confirm/<版本名>.json [--tree 源码目录]
     python -B DD.ModLoader/tools/dd_update.py blind [--baseline 基线.json --exe exe] [--json 输出.json]
     python -B DD.ModLoader/tools/dd_update.py selftest [--only blind,mutants,mcheck,roundtrip,compare] [--samples 名字,...]
 
@@ -18,8 +20,11 @@ baseline   生成基线快照（默认写 tools/baseline/<版本名>.json，Stea
 simstats   相似度度量的数据：同一函数跨版本、最近冒充者、随机函数对的分布。
 suggest    给清单项生成运行时依据的候选（写 layout.inc 时用），见 ddupdate/suggest.py。
 repair     对 verify 失败的项在新 exe 里定位，重新生成特征码、偏移和依据模式，输出逐项报告、清单补丁、旧→新 RVA
-           对照表；--apply 写进清单（--tree 时写进副本）再 verify。不改 DD_KNOWN_BUILD。见 ddupdate/repair.py。
-accept     verify 通过后把 exe 加进 DD_KNOWN_BUILD，生成这个版本的基线。
+           对照表；--apply 写进清单（--tree 时写进副本），未知版本同时写候选记录 DD_CANDIDATE_BUILD，再 verify。
+           不改 DD_KNOWN_BUILD。见 ddupdate/repair.py。
+accept     verify 通过、确认清单核对过、用户在终端里输入 yes 之后，把候选记录换成 DD_KNOWN_BUILD（没有候选记录时直接加），
+           生成这个版本的基线和确认记录。accept 是用户的步骤（ADR 0035），代理只在副本里跑（--tree、--yes）。
+audit      事后复查确认记录：清单哈希、accept 的逐行改动、证据文件的 sha256、运行记录（见 ddupdate/confirm.py 的 audit）。
 blind      跨版本盲定位自测：以一个版本的基线、不用现有特征码，在另一个版本里定位全部特征码项并和现有结果比较，
            错误必须为 0。
 selftest   U1 的全部自测（盲定位、变异样本、清单变异、往返、C++/Python 对照），全部通过时退出码 0，见 ddupdate/selftest.py。
@@ -59,6 +64,13 @@ def cmd_baseline(args, out):
     for _tag, path in exes:
         image = Image(path)
         label = manifest.known_builds.get(image.sha1)
+        if not label and not args.out:
+            # U1 修复 FC（审核 B 的应修 1）：未知版本的基线不能当参照，不写进 tools/baseline（游戏更新后跑不带参数的 baseline，
+            # 默认 exe 已经是新版本）。未知版本先 repair、accept，accept 会生成它的基线
+            out.write(f"{path}\n  sha1={image.sha1} 不是已知版本：不写进 {out_dir}（未知版本的基线不能当参照，accept 之后才生成）；"
+                      "确实要看它的基线时用 --out 写到别处\n")
+            code = verify.EXIT_ERROR
+            continue
         sig_results = sigs_mod.resolve_all(image, manifest, label, foreign)
         failed = [sid for sid, r in sig_results.items() if r.status != "ok"]
         data = baseline_mod.generate(image, manifest, sig_results, label)
@@ -68,7 +80,7 @@ def cmd_baseline(args, out):
         out.write(f"{path}\n  sha1={image.sha1} {'已知版本 ' + label if label else '未知版本'} -> {target}（{size} 字节）\n")
         if failed:
             out.write(f"  注意：{len(failed)} 条特征码没有解析成功，基线里记为失败：{', '.join(failed)}\n")
-            code = 1
+            code = max(code, 1)
     return code
 
 
@@ -114,6 +126,8 @@ def main(argv=None):
         return repair.cmd_repair(args, out)
     if args.command == "accept":
         return repair.cmd_accept(args, out)
+    if args.command == "audit":
+        return repair.cmd_audit(args, out)
     if args.command == "blind":
         return repair.cmd_blind(args, out)
     if args.command == "selftest":

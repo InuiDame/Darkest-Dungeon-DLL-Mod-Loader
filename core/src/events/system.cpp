@@ -1,5 +1,6 @@
 #include "system.h"
 
+#include "../candidate.h"
 #include "../game/layout.h"
 #include "../guard.h"
 #include "churn_log.h"
@@ -9,8 +10,10 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -229,17 +232,42 @@ struct ListData {
 };
 static_assert(sizeof(ListData) == kListDataSize && offsetof(ListData, dirty) == kListDataDirty);
 
-// Listener<T const> / Listener<T> 布局（ListenerPriority、ListenerFunction，std::function 的实现指针在其中 StdFunctionImpl）
+// Listener<T const> / Listener<T> 布局（ListenerPriority、ListenerFunction，std::function 的实现指针在其中 StdFunctionImpl）。
+// U1 修复 FE（审核 C 阻断 2 的排查）：StdFunctionSize 是推出来的（实现指针偏移 + 8），后面多留 kStdFunctionSlack 字节的 0：
+// std::function 在实现指针之后多了成员时，游戏按自己的布局读到的是我们的 0，不会读到 listener 对象外面
+constexpr std::size_t kStdFunctionSlack = 0x40;  // 不是游戏布局：DDCore 自己留的余量
 struct FakeListener {
     void* vtable;
     std::int32_t priority;
     std::int32_t pad0;
     std::uint8_t funcStorage[kStdFunctionImpl];
     void* funcImpl;
+    std::uint8_t slack[kStdFunctionSize - kStdFunctionImpl - sizeof(void*) + kStdFunctionSlack];
 };
 static_assert(offsetof(FakeListener, priority) == kListenerPriority && offsetof(FakeListener, funcStorage) == kListenerFunction &&
     offsetof(FakeListener, funcImpl) == kListenerFunction + kStdFunctionImpl &&
-    sizeof(FakeListener) == kListenerFunction + kStdFunctionSize);
+    sizeof(FakeListener) == kListenerFunction + kStdFunctionSize + kStdFunctionSlack);
+
+// listener 表项的布局：Event（EventListenerDataContainer）和 Query（BaseListenerDataContainer）是两个结构（U1 修复 FE，审核 C 的应修 1）
+struct EntryLayout {
+    std::size_t stride;
+    std::size_t listener;
+    std::size_t active;
+};
+
+// 表项个数：last - first 要是 stride 的整数倍（U1 修复 FE：stride 错了时按 e != last 走会越过 last 去写 active）
+bool EntryCount(std::uint8_t* first, std::uint8_t* last, std::size_t stride, std::size_t* count)
+{
+    if (!first && !last) {  // 空的 vector（还没有表项）
+        *count = 0;
+        return true;
+    }
+    if (!first || last < first || stride == 0 || static_cast<std::size_t>(last - first) % stride != 0) {
+        return false;
+    }
+    *count = static_cast<std::size_t>(last - first) / stride;
+    return true;
+}
 
 // 派发策略，见 system.h
 enum class ListKind { Event, Query };
@@ -586,6 +614,57 @@ bool PreAllowed(Topic* topic)
     return Dispatchable(topic) && !ActivePvP();
 }
 
+// ---- 候选版本的核对记录（U1 修复 FE，candidate.h）----
+// 语义 hook 的 detour 按 layout.inc 的原型项（Proto*，没有静态依据）转发参数。候选模式下每个 detour 头几次被调用时看参数合不合理：
+// actor 参数的虚表是 Hero 或 Monster、浮点参数是有限值、指针参数可读，这些不成立时多半是参数个数或顺序变了（hook 按旧原型取参数）。
+// 只读，SEH 保护，不改变 detour 的行为
+
+const char* CandActorKind(const void* p)
+{
+    if (!p) {
+        return nullptr;
+    }
+    __try {
+        const void* vt = *static_cast<void* const*>(p);
+        if (g_ctx->addr->heroVtable && vt == g_ctx->addr->heroVtable) {
+            return "Hero";
+        }
+        if (g_ctx->addr->monsterVtable && vt == g_ctx->addr->monsterVtable) {
+            return "Monster";
+        }
+        return nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool CandReadable(const void* p, std::size_t n)
+{
+    if (!p) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    const auto end = static_cast<const std::uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+    return static_cast<const std::uint8_t*>(p) + n <= end;
+}
+
+// actor 参数和一个浮点参数（伤害、治疗量、压力）
+void CandActorArg(const char* item, const void* actor, float value, const char* what)
+{
+    if (!cand::Active()) {
+        return;
+    }
+    const char* kind = CandActorKind(actor);
+    const bool ok = kind && std::isfinite(value);
+    char text[200];
+    std::snprintf(text, sizeof(text), "第 1 个参数 %p 的虚表是 %s，%s=%g", actor, kind ? kind : "（不是 Hero/Monster）", what,
+        static_cast<double>(value));
+    cand::Record(item, "detour_args_plausible", text, ok);
+}
+
 // ---- 语义 hook 的 detour ----
 
 void* DamageImpl(DamageFn orig, bool isHero, void* self, void* prng, float damage, const int* type, unsigned src,
@@ -663,15 +742,32 @@ void* DamageImpl(DamageFn orig, bool isHero, void* self, void* prng, float damag
     return result;
 }
 
+// 伤害的第 4、6 个参数是指向伤害类型、来源类型的 int*（ProtoActorDamage 的说明）
+void CandDamageArgs(const void* self, float damage, const int* type, const int* st)
+{
+    if (!cand::Active()) {
+        return;
+    }
+    const bool ptrs = CandReadable(type, 4) && CandReadable(st, 4);
+    const int t = ptrs ? *type : -1;
+    const bool ok = CandActorKind(self) && std::isfinite(damage) && ptrs && t >= 0 && t < 64;
+    char text[200];
+    std::snprintf(text, sizeof(text), "actor=%p（%s），伤害=%g，*伤害类型=%d，来源类型指针%s可读", self,
+        CandActorKind(self) ? CandActorKind(self) : "不是 Hero/Monster", static_cast<double>(damage), t, ptrs ? "" : "不");
+    cand::Record("ProtoActorDamage", "detour_args_plausible", text, ok);
+}
+
 void* __fastcall HeroDamageDetour(void* self, void* prng, float damage, const int* type, unsigned src, const int* st,
     bool crit, void* attacker)
 {
+    CandDamageArgs(self, damage, type, st);
     return DamageImpl(g_ctx->orig.heroDamage, true, self, prng, damage, type, src, st, crit, attacker);
 }
 
 void* __fastcall MonsterDamageDetour(void* self, void* prng, float damage, const int* type, unsigned src,
     const int* st, bool crit, void* attacker)
 {
+    CandDamageArgs(self, damage, type, st);
     return DamageImpl(g_ctx->orig.monsterDamage, false, self, prng, damage, type, src, st, crit, attacker);
 }
 
@@ -735,6 +831,14 @@ bool __fastcall ConsumeBlockDetour(void* self, int type, float damage)
     }
     // 调用者：怪物受伤的返回点是 MonsterBlockReturn；其余（英雄 4836A0，含英雄型怪物）按英雄的规则
     const void* caller = _ReturnAddress();
+    if (cand::Active()) {
+        char what[48];
+        std::snprintf(what, sizeof(what), "伤害类型 %d、最终伤害", type);
+        CandActorArg("ProtoConsumeHealthDamageBlock", self, damage, what);
+        if (type < 0 || type >= 64) {
+            cand::Record("ProtoConsumeHealthDamageBlock", "detour_args_plausible", std::string("伤害类型超出 0..63：") + std::to_string(type), false);
+        }
+    }
     const bool blocked = c.orig.consumeBlock(self, type, damage);
     if (!IsMain() || !self || !Dispatchable(c.damageFinal) || ActivePvP()) {
         return blocked;
@@ -744,6 +848,16 @@ bool __fastcall ConsumeBlockDetour(void* self, int type, float damage)
     bool dead = false;
     bool deathsDoor = false;
     const bool predicatesOk = CallActorPredicate(self, kVtSlotDead, &dead) && CallActorPredicate(self, kVtSlotDeathsDoor, &deathsDoor);
+    if (cand::Active()) {
+        // 槽位 40、43 按 bool(Actor*) 调用：调用返回，英雄在死门上时 HP == 0（Hero 478190 的判断；已死还看 +0x1304，不比）
+        const float hp = ReadFloat(self, kActorHp);
+        const bool hero = CandActorKind(self) && std::strcmp(CandActorKind(self), "Hero") == 0;
+        const bool consistent = predicatesOk && (!hero || !deathsDoor || hp == 0.0f);
+        char text[160];
+        std::snprintf(text, sizeof(text), "槽位 %zu、%zu 返回 已死=%d、在死门上=%d，HP=%g", kVtSlotDead, kVtSlotDeathsDoor, dead, deathsDoor,
+            static_cast<double>(hp));
+        cand::Record("ProtoActorPredicate", "predicate_matches_hp", predicatesOk ? text : "槽位 40/43 调用出了异常", consistent);
+    }
     const bool isHero = c.addr->heroVtable && *static_cast<void* const*>(self) == c.addr->heroVtable;
     void* attacker = g_damageContext && g_damageContext->target == self ? g_damageContext->attacker : nullptr;
     Slot slots[kMaxFields]{};
@@ -852,12 +966,14 @@ float HealImpl(HealFn orig, void* self, void* prng, float amount, void* healer, 
 float __fastcall HeroHealDetour(void* self, void* prng, float amount, void* healer, int type, bool crit, void* out,
     bool silent)
 {
+    CandActorArg("ProtoActorHeal", self, amount, "治疗量");
     return HealImpl(g_ctx->orig.heroHeal, self, prng, amount, healer, type, crit, out, silent);
 }
 
 float __fastcall MonsterHealDetour(void* self, void* prng, float amount, void* healer, int type, bool crit, void* out,
     bool silent)
 {
+    CandActorArg("ProtoActorHeal", self, amount, "治疗量");
     return HealImpl(g_ctx->orig.monsterHeal, self, prng, amount, healer, type, crit, out, silent);
 }
 
@@ -916,11 +1032,13 @@ float StressImpl(StressFn orig, void* self, void* prng, float amount, void* sour
 
 float __fastcall HeroStressDetour(void* self, void* prng, float amount, void* source, int type)
 {
+    CandActorArg("ProtoActorStress", self, amount, "压力");
     return StressImpl(g_ctx->orig.heroStress, self, prng, amount, source, type);
 }
 
 float __fastcall MonsterStressDetour(void* self, void* prng, float amount, void* source, int type)
 {
+    CandActorArg("ProtoActorStress", self, amount, "压力");
     return StressImpl(g_ctx->orig.monsterStress, self, prng, amount, source, type);
 }
 
@@ -930,6 +1048,16 @@ void __fastcall EffectApplyDetour(void* prng, void* performer, void* target, con
     auto& c = *g_ctx;
     if (!c.orig.effect) {
         return;
+    }
+    if (cand::Active()) {
+        // 13 个参数：目标是 actor，effect 指针可读，两个浮点有限，来源在枚举表的范围里（ProtoEffectApplyInternal 的说明）
+        const bool ok = CandActorKind(target) && (!performer || CandActorKind(performer)) && CandReadable(effect, kEffectReadSize) &&
+            std::isfinite(f1) && std::isfinite(f2) && source >= 0 && source < static_cast<int>(kEnumSource);
+        char text[220];
+        std::snprintf(text, sizeof(text), "performer=%p（%s）target=%p（%s）effect=%p，f1=%g f2=%g，来源=%d", performer,
+            performer ? (CandActorKind(performer) ? CandActorKind(performer) : "不是 actor") : "空", target,
+            CandActorKind(target) ? CandActorKind(target) : "不是 actor", effect, static_cast<double>(f1), static_cast<double>(f2), source);
+        cand::Record("ProtoEffectApplyInternal", "detour_args_plausible", text, ok);
     }
     if (!IsMain() || !effect) {
         if (!IsMain()) {
@@ -1076,13 +1204,37 @@ void DispatchHit(void* battle, void* attack, void* tgt, bool originalHit)
     }
 }
 
+// 命中结算的 3 个参数（ProtoApplyHit、ProtoApplyMiss）：攻击数据、目标数据可读，目标是 actor；ApplyHit 时目标数据的是否命中
+// （TargetHit）是 1、ApplyMiss 时是 0（游戏按它选函数），伤害（宽度 HitDataScalarSize）是有限值
+void CandHitArgs(void* attack, void* tgt, bool hitPath)
+{
+    if (!cand::Active()) {
+        return;
+    }
+    const auto* td = static_cast<const std::uint8_t*>(tgt);
+    const bool readable = CandReadable(attack, kAttackSkill + 8) && CandReadable(tgt, kTargetCrit + 1);
+    const void* target = readable ? *reinterpret_cast<void* const*>(td + kTargetActor) : nullptr;
+    const std::uint8_t hitByte = readable ? td[kTargetHit] : 0xFF;
+    const float damage = readable ? *reinterpret_cast<const float*>(td + kTargetDamage) : 0.0f;
+    char text[200];
+    std::snprintf(text, sizeof(text), "%s：目标 %p（%s），+0x%zX 的是否命中=%u，+0x%zX 的伤害=%g", hitPath ? "ApplyHit" : "ApplyMiss", target,
+        CandActorKind(target) ? CandActorKind(target) : "不是 actor", kTargetHit, static_cast<unsigned>(hitByte), kTargetDamage,
+        static_cast<double>(damage));
+    cand::Record(hitPath ? "ProtoApplyHit" : "ProtoApplyMiss", "detour_args_plausible", text, readable && CandActorKind(target));
+    cand::Record("TargetHit", hitPath ? "hit_flag_on_apply_hit" : "hit_flag_on_apply_miss", text,
+        readable && hitByte == (hitPath ? 1 : 0));
+    cand::Record("HitDataScalarSize", "target_damage_finite", text, readable && std::isfinite(damage) && td[kTargetCrit] <= 1);
+}
+
 void __fastcall ApplyHitDetour(void* battle, void* attack, void* tgt)
 {
+    CandHitArgs(attack, tgt, true);
     DispatchHit(battle, attack, tgt, true);
 }
 
 void __fastcall ApplyMissDetour(void* battle, void* attack, void* tgt)
 {
+    CandHitArgs(attack, tgt, false);
     DispatchHit(battle, attack, tgt, false);
 }
 
@@ -1160,13 +1312,44 @@ void SkillImpl(void* battle, void* performer, const void* skill, void* targets, 
     }
 }
 
+// 技能 hook 的参数（ProtoActorDoAttackSkill、ProtoActorDoSkillFriendly）：执行者是 actor，技能可读，目标是 vector<Actor*>
+// （first <= last、按 8 字节对齐，元素是 actor）
+void CandSkillArgs(const char* item, void* performer, const void* skill, void* targets)
+{
+    if (!cand::Active()) {
+        return;
+    }
+    bool vecOk = false;
+    std::size_t count = 0;
+    std::size_t actors = 0;
+    if (CandReadable(targets, kStdVectorSize)) {
+        auto** first = VecFirst(targets);
+        auto** last = VecLast(targets);
+        vecOk = first <= last && (reinterpret_cast<std::uintptr_t>(last) - reinterpret_cast<std::uintptr_t>(first)) % 8 == 0 &&
+            last - first < 64 && (first == last || CandReadable(first, static_cast<std::size_t>(last - first) * 8));
+        if (vecOk) {
+            count = static_cast<std::size_t>(last - first);
+            for (auto** p = first; p != last; ++p) {
+                actors += CandActorKind(*p) ? 1 : 0;
+            }
+        }
+    }
+    const bool ok = CandActorKind(performer) && CandReadable(skill, kSkillFriendly + 1) && vecOk && actors == count;
+    char text[200];
+    std::snprintf(text, sizeof(text), "执行者 %p（%s），技能 %p，目标 vector %s、%zu 个其中 actor %zu 个", performer,
+        CandActorKind(performer) ? CandActorKind(performer) : "不是 actor", skill, vecOk ? "合法" : "不合法", count, actors);
+    cand::Record(item, "detour_args_plausible", text, ok);
+}
+
 void __fastcall AttackSkillDetour(void* battle, void* performer, const void* skill, void* targets)
 {
+    CandSkillArgs("ProtoActorDoAttackSkill", performer, skill, targets);
     SkillImpl(battle, performer, skill, targets, false, false);
 }
 
 void __fastcall FriendlySkillDetour(void* battle, void* performer, const void* skill, void* targets, bool flag)
 {
+    CandSkillArgs("ProtoActorDoSkillFriendly", performer, skill, targets);
     SkillImpl(battle, performer, skill, targets, true, flag);
 }
 
@@ -1195,6 +1378,17 @@ void __fastcall AdvanceRoundDetour(void* battle)
         c.hub->Dispatch(c.roundEnd, payload);
     }
     c.orig.advanceRound(battle);
+    if (cand::Active()) {
+        // 1 个参数（ProtoBattleAdvanceRound）：rcx 是 Raid::Current 内嵌的 Battle，原函数把回合数加一；回合数按 int 读（BattleIntSize）
+        const int roundAfter = *reinterpret_cast<const int*>(static_cast<const std::uint8_t*>(battle) + kBattleRound);
+        const void* raid = c.addr->raidCurrent ? *c.addr->raidCurrent : nullptr;
+        const bool embedded = raid && battle == static_cast<const std::uint8_t*>(raid) + kRaidBattle;
+        char text[160];
+        std::snprintf(text, sizeof(text), "rcx=%p %s Raid+0x%zX，回合 %d -> %d", battle, embedded ? "是" : "不是", kRaidBattle, roundBefore,
+            roundAfter);
+        cand::Record("ProtoBattleAdvanceRound", "round_increments", text, embedded && roundAfter == roundBefore + 1);
+        cand::Record("BattleIntSize", "round_small_int", text, roundAfter >= 1 && roundAfter < 1000);
+    }
     if (Dispatchable(c.roundStart)) {
         const int roundAfter = *reinterpret_cast<const int*>(static_cast<const std::uint8_t*>(battle) + kBattleRound);
         Slot slots[kMaxFields]{};
@@ -1217,6 +1411,13 @@ int __fastcall StartTurnDetour(void* behaviors, void* prng, void* actor)
             LogNonMainOnce("battle.turn");
         }
         return c.orig.startTurn ? c.orig.startTurn(behaviors, prng, actor) : 0;
+    }
+    if (cand::Active()) {
+        // 3 个参数（ProtoCombatStartTurn）：第 3 个是当前行动的 actor，第 1 个可读
+        char text[120];
+        std::snprintf(text, sizeof(text), "behaviors=%p，actor=%p（%s）", behaviors, actor,
+            CandActorKind(actor) ? CandActorKind(actor) : "不是 actor");
+        cand::Record("ProtoCombatStartTurn", "detour_args_plausible", text, CandReadable(behaviors, 8) && CandActorKind(actor));
     }
     if (Dispatchable(c.turnStart)) {
         Slot slots[kMaxFields]{};
@@ -1782,7 +1983,7 @@ struct System::Impl {
             return;
         }
         for (int i = 0; i < addr->queryTypeCount; ++i) {
-            const char* raw = addr->queryClassNames + static_cast<std::size_t>(i) * kClassNameStride;
+            const char* raw = addr->queryClassNames + static_cast<std::size_t>(i) * kQueryClassNameStride;
             auto type = std::make_unique<TypeState>();
             type->kind = ListKind::Query;
             type->id = i;
@@ -1844,16 +2045,41 @@ struct System::Impl {
         return *first + type.id;
     }
 
+    static EntryLayout EntryOf(ListKind kind)
+    {
+        return kind == ListKind::Event ? EntryLayout{ kListenerEntrySize, kListenerEntryListener, kListenerEntryActive }
+                                       : EntryLayout{ kQueryListenerEntrySize, kQueryListenerEntryListener, kQueryListenerEntryActive };
+    }
+
     void AddListener(TypeState& type)
     {
         auto* list = ListOf(type);
         if (!list) {
             return;
         }
+        const EntryLayout layout = EntryOf(type.kind);
+        std::size_t before = 0;
+        const bool beforeOk = EntryCount(list->first, list->last, layout.stride, &before);
         if (type.kind == ListKind::Event) {
             reinterpret_cast<ListenerAddFn>(deps.addr->listenerAdd)(list, &type.listener);
         } else {
             reinterpret_cast<ListenerAddFn>(deps.addr->queryListenerAdd)(list, &type.listener);
+        }
+        if (cand::Active()) {
+            // 候选版本的核对记录（U1 修复 FE）：按 2 个参数调用 Add 之后，列表多了一个表项，它指向我们的 listener、active 为 1
+            std::size_t after = 0;
+            int ours = 0;
+            const bool afterOk = EntryCount(list->first, list->last, layout.stride, &after);
+            for (std::size_t i = 0; afterOk && i < after; ++i) {
+                const auto* e = list->first + i * layout.stride;
+                ours += *reinterpret_cast<void* const*>(e + layout.listener) == &type.listener && e[layout.active] == 1 ? 1 : 0;
+            }
+            char text[200];
+            std::snprintf(text, sizeof(text), "%s（type %d）：表项 %zu -> %zu（步长 0x%zX%s），指向我们的 listener、active=1 的表项 %d 个",
+                type.topic ? type.topic->name.c_str() : type.name.c_str(), type.id, before, after, layout.stride,
+                beforeOk && afterOk ? "" : "，长度不是步长的整数倍", ours);
+            cand::Record(type.kind == ListKind::Event ? "ProtoListenerAdd" : "ProtoQueryListenerAdd", "listener_add_appends", text,
+                beforeOk && afterOk && after == before + 1 && ours == 1);
         }
     }
 
@@ -1864,10 +2090,16 @@ struct System::Impl {
         if (!list) {
             return;
         }
-        const std::size_t stride = type.kind == ListKind::Event ? kListenerEntrySize : kQueryListenerEntrySize;
-        for (auto* e = list->first; e != list->last; e += stride) {
-            if (*reinterpret_cast<void**>(e + kListenerEntryListener) == &type.listener) {
-                e[kListenerEntryActive] = 0;
+        const EntryLayout layout = EntryOf(type.kind);
+        std::size_t count = 0;
+        if (!EntryCount(list->first, list->last, layout.stride, &count)) {
+            Log(DD_LOG_ERROR, "注销 listener " + type.name + "：列表长度不是表项大小的整数倍，没有改动游戏的列表");
+            return;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            auto* e = list->first + i * layout.stride;
+            if (*reinterpret_cast<void**>(e + layout.listener) == &type.listener) {
+                e[layout.active] = 0;
                 list->dirty = 1;
             }
         }
@@ -1929,16 +2161,20 @@ struct System::Impl {
         if (!list) {
             return;
         }
-        const std::size_t stride = type.kind == ListKind::Event ? kListenerEntrySize : kQueryListenerEntrySize;
-        const std::size_t total = static_cast<std::size_t>(list->last - list->first) / stride;
+        const EntryLayout layout = EntryOf(type.kind);
+        const std::size_t stride = layout.stride;
+        std::size_t total = 0;
+        if (!EntryCount(list->first, list->last, stride, &total)) {
+            return;
+        }
         int active = 0;
         int ourActiveIndex = -1;
         int minPriority = INT_MAX;
         int minCount = 0;
         for (std::size_t i = 0; i < total; ++i) {
             auto* e = list->first + i * stride;
-            auto* listener = *reinterpret_cast<std::uint8_t**>(e + kListenerEntryListener);
-            if (!e[kListenerEntryActive]) {
+            auto* listener = *reinterpret_cast<std::uint8_t**>(e + layout.listener);
+            if (!e[layout.active]) {
                 continue;
             }
             const int priority = SafeReadInt(listener + kListenerPriority);
@@ -2001,7 +2237,12 @@ struct System::Impl {
             int lowest = INT_MAX;
             int active = 0;
             int ourIndex = -1;
-            for (auto* e = list->first; e != list->last; e += kListenerEntrySize) {
+            std::size_t count = 0;
+            if (!EntryCount(list->first, list->last, kListenerEntrySize, &count)) {
+                continue;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                auto* e = list->first + i * kListenerEntrySize;
                 auto* listener = *reinterpret_cast<std::uint8_t**>(e + kListenerEntryListener);
                 if (!e[kListenerEntryActive]) {
                     continue;
@@ -2236,6 +2477,19 @@ namespace {
 // 通用 listener 的 _Do_call：rcx 是 FakeImpl，rdx 是 T const*&&
 int __fastcall ImplDoCall(FakeImpl* self, const void* const* ppEvent);
 
+// 实现虚表之后的陷阱槽（U1 修复 FE，审核 C 阻断 2 的排查）：StdFuncImplVtableSlots 是推出来的（_Delete_this 是倒数第二个虚函数）。
+// MSVC 换版本后实现的虚表多了槽时，游戏会调用表外的槽；后面补几个陷阱，被调用时记一条错误、返回 0，不会跳到表外的内存
+constexpr std::size_t kImplVtableTrapSlots = 8;  // 不是游戏布局：DDCore 自己留的余量
+std::atomic<bool> g_implTrapped{ false };
+std::uintptr_t __fastcall ImplTrap(void*, void*, void*, void*)
+{
+    if (!g_implTrapped.exchange(true)) {
+        OutputDebugStringA("[DDCore] 游戏调用了 std::function 实现虚表之外的槽（StdFuncImplVtableSlots 可能变了）\n");
+        cand::Record("StdFuncImplVtableSlots", "impl_vtable_trap_not_called", "游戏调用了实现虚表之外的陷阱槽", false);
+    }
+    return 0;
+}
+
 void* const kImplVtableStorage[] = {
     reinterpret_cast<void*>(&ImplCopy),
     reinterpret_cast<void*>(&ImplMove),
@@ -2243,17 +2497,49 @@ void* const kImplVtableStorage[] = {
     reinterpret_cast<void*>(&ImplTarget),
     reinterpret_cast<void*>(&ImplDelete),
     reinterpret_cast<void*>(&ImplGet),
+    reinterpret_cast<void*>(&ImplTrap), reinterpret_cast<void*>(&ImplTrap), reinterpret_cast<void*>(&ImplTrap),
+    reinterpret_cast<void*>(&ImplTrap), reinterpret_cast<void*>(&ImplTrap), reinterpret_cast<void*>(&ImplTrap),
+    reinterpret_cast<void*>(&ImplTrap), reinterpret_cast<void*>(&ImplTrap),
 };
-static_assert(std::size(kImplVtableStorage) == kStdFuncImplVtableSlots, "std::function 实现的虚表槽数和 layout.inc 不一致");
+static_assert(std::size(kImplVtableStorage) == kStdFuncImplVtableSlots + kImplVtableTrapSlots,
+    "std::function 实现的虚表槽数和 layout.inc 不一致");
 static_assert(kArgs<decltype(&ImplDoCall)> == kProtoStdFuncDoCall, "_Do_call 的参数个数和 layout.inc 的 ProtoStdFuncDoCall 不一致");
 
 // 回调入口用的全局实例（同时只有一个 System）
 System::Impl* g_impl = nullptr;
 
 // SEH 外壳：_Do_call 不能抛异常穿越游戏栈帧
+// 候选版本的核对记录（U1 修复 FE）：游戏第一次经我们的实现调用 _Do_call 时看参数（ProtoStdFuncDoCall）；伪造虚表的 listener
+// 收到调用说明 __RTDynamicCast 认了我们按 Rtti*Size 写的 COL、CHD、BCD，而且只用了虚表 -1 处的 COL（ForgedListenerVtableSlots）
+void CandDoCall(FakeImpl* self, const void* const* ppEvent)
+{
+    auto* type = self->type;
+    const bool selfOk = type && &type->impl == self;
+    const void* object = CandReadable(ppEvent, 8) ? *ppEvent : nullptr;
+    const auto* image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+    const void* vtable = CandReadable(object, 8) ? *static_cast<void* const*>(object) : nullptr;
+    const bool vtableInImage = vtable >= image && vtable < image + nt->OptionalHeader.SizeOfImage;
+    char text[220];
+    std::snprintf(text, sizeof(text), "%s %s：this 是我们的实现=%s，*参数=%p，对象的虚表 %p %s exe 映像里", type && type->kind == ListKind::Event ? "Event" : "Query",
+        type ? type->name.c_str() : "?", selfOk ? "是" : "否", object, vtable, vtableInImage ? "在" : "不在");
+    cand::Record("ProtoStdFuncDoCall", type && type->kind == ListKind::Event ? "do_call_event_args" : "do_call_query_args", text,
+        selfOk && vtableInImage);
+    if (type && type->forgedVtable && selfOk) {
+        const std::string why = "伪造虚表的 listener " + type->name + " 收到了 _Do_call（游戏经虚表 -1 的 COL 做 __RTDynamicCast 成功）";
+        for (const char* item : { "RttiObjectLocatorSize", "RttiClassHierarchySize", "RttiBaseClassDescriptorSize", "ForgedListenerVtableSlots" }) {
+            cand::Record(item, "forged_listener_dispatched", why, true);
+        }
+    }
+}
+
 int ImplDoCallSeh(FakeImpl* self, const void* const* ppEvent)
 {
     __try {
+        if (cand::Active()) {
+            CandDoCall(self, ppEvent);
+        }
         auto* type = self->type;
         if (type->kind == ListKind::Event) {
             g_impl->HandleEventCallback(*type, static_cast<const std::uint8_t*>(*ppEvent));
@@ -2282,8 +2568,41 @@ void* const* System::Impl::kImplVtable()
     return kImplVtableStorage;
 }
 
+// 候选版本的核对记录（U1 修复 FE）：负载里 bool 字段（Raw::B8）的原始字节只能是 0 或 1。SDK 只给插件 bool 值，原始字节只有
+// 这里看得到；其余字段的取值由 test_events 按类型和含义检查。清单项的名字是 Ev<类名去掉 Event>_<字段>、Qy<类名去掉 Query>_<字段>
+static void CandRawChecks(const TypeState& type, const std::uint8_t* object)
+{
+    const bool event = type.kind == ListKind::Event;
+    std::string base = type.name;
+    const std::string suffix = event ? "Event" : "Query";
+    if (base.size() > suffix.size() && base.compare(base.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        base.resize(base.size() - suffix.size());
+    }
+    const auto check = [&](const FieldMap& map) {
+        if (map.raw != Raw::B8) {
+            return;
+        }
+        const std::string item = std::string(event ? "Ev" : "Qy") + base + "_" + map.field;
+        const unsigned byte = object[map.offset];
+        char text[160];
+        std::snprintf(text, sizeof(text), "%s +0x%X 的字节是 %u", type.name.c_str(), map.offset, byte);
+        cand::Record(item.c_str(), "bool_byte_0_or_1", text, byte <= 1);
+    };
+    for (const auto& target : type.targets) {
+        for (const auto& map : target.fields) {
+            check(map);
+        }
+    }
+    for (const auto& field : type.queryFields) {
+        check(field.map);
+    }
+}
+
 void System::Impl::HandleEventCallback(TypeState& type, const std::uint8_t* event)
 {
+    if (cand::Active()) {
+        CandRawChecks(type, event);
+    }
     const DWORD thread = GetCurrentThreadId();
     if (!type.firstLogged) {
         type.firstLogged = true;
@@ -2339,6 +2658,9 @@ void System::Impl::HandleEventCallback(TypeState& type, const std::uint8_t* even
 
 void System::Impl::HandleQueryCallback(TypeState& type, std::uint8_t* query)
 {
+    if (cand::Active()) {
+        CandRawChecks(type, query);
+    }
     const DWORD thread = GetCurrentThreadId();
     if (!type.firstLogged) {
         type.firstLogged = true;
@@ -2397,6 +2719,14 @@ System::System(SystemDeps deps) : impl_(std::make_unique<Impl>())
     impl.ctx.log = impl.deps.log;
     g_ctx = &impl.ctx;
     impl.FindListenerVtables();
+    if (cand::Active()) {
+        // 候选版本的核对记录（U1 修复 FE）：按 TypeDescriptor +kRttiTypeDescriptorName 的修饰名找到了游戏自己的 Listener 虚表
+        char offset[16];
+        std::snprintf(offset, sizeof(offset), "+0x%zX", kRttiTypeDescriptorName);
+        const std::string text = std::string("按 TypeDescriptor ") + offset + " 的修饰名（.?AV?$Listener@…）找到 Event 的 " +
+            std::to_string(impl.eventVtables.size()) + " 张、Query 的 " + std::to_string(impl.queryVtables.size()) + " 张 Listener 虚表";
+        cand::Record("RttiTypeDescriptorName", "listener_td_names_found", text, impl.eventVtables.size() >= 5 && impl.queryVtables.size() >= 1);
+    }
     impl.RegisterSemanticTopics();
     impl.RegisterNativeTopics();
     impl.RegisterQueryTopics();

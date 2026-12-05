@@ -258,6 +258,10 @@ bool ParseEffectText(std::string_view text, std::vector<EffectBlock>* blocks, st
 // 名字为空或超过 63 字节、同一段文本里重名（或哈希相同）时返回 false
 bool ExtractEffectNames(std::string_view text, std::vector<std::string>* names, std::string* why);
 
+// 填充检查（U1 修复 FE，审核 C 的阻断 2）：buffer 的前 size 字节原来全是 fill，返回游戏写到的最高字节 + 1（从后往前第一个不是 fill
+// 的字节），一个都没写时返回 0。写进去的字节恰好等于 fill 时会少算，所以 fill 要选游戏不太会写的值（结果对象里是 0 和堆指针）
+std::size_t WrittenExtent(const std::uint8_t* buffer, std::size_t size, std::uint8_t fill);
+
 // 定义的归属：名字（或 id）哈希 → 插件。每次进存档清空（Buff 库、effect map 每次读档重建，P4-0C 探针 0A-10、0A-11）
 class OwnerTable
 {

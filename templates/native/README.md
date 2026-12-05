@@ -20,7 +20,7 @@
    python -B DD.ModLoader/tools/dd_update.py baseline --sigs <你的特征码文件> --out <插件目录>/baseline
    ```
 
-   每个已知版本一份（`steam.json`、`nosteam.json`，版本名取自 DDModLoader 的 `DD_KNOWN_BUILD`）。改了特征码要重新生成。
+   每个已知版本一份（`steam.json`、`nosteam.json`，版本名取自 DDModLoader 的 `DD_KNOWN_BUILD`）。改了特征码要重新生成。只有已知版本的基线能当参照：游戏更新之后才对着新 exe 生成的基线，拿来校验同一个新 exe 等于自己和自己比，工具不用它（报告里写「不用的基线」）；对未知 exe 校验又没有能用的基线时 verify 退出码 2（`NOBL`），修复工具拒绝开始。
 4. 游戏更新后，先校验，带上基线才会做同一性检查（命中的是不是原来那个函数）：
 
    ```
@@ -34,6 +34,8 @@
    ```
 
    报告里 `FIX高` 可以直接用，`FIX中` 要自己对照反汇编确认，`MANU` 是工具不给结论的（列出了原因和候选）。HOOK 的入口改成新的偷取字节时会同时改 `DD_ENTRY`，插件代码里装 hook 用的字节数要跟着改。退出码 0 没有需要人工的项，1 只有 `OPT` 的，2 有 `REQUIRED` 的。
-6. 改完在新版本上重新生成基线（第 3 步），把新的模式抄回插件代码。
+
+   `--sigs` 时 `--apply` 只改你的特征码文件，不写候选记录（`DD_CANDIDATE_BUILD` 只属于 DDModLoader 的主清单），也不需要 `--label`。
+6. 改完把新的模式抄回插件代码。DDModLoader 把这个新版本记为已知版本（`DD_KNOWN_BUILD` 里有它；DDModLoader 这边要经过候选运行和用户的 accept，见 `docs/06-workflow.md` 的「游戏更新后」，只有 `DD_CANDIDATE_BUILD` 的候选版本还不算已知版本）之后，再在新版本上重新生成基线（第 3 步），下一次更新拿它当参照；在那之前生成的基线工具不用。
 
 一次实际运行（U1d，用 selftest 的变异样本 `build/u1d/mut/frame.exe` 代替「新 exe」，那个样本把 `Campaign::Current` 所在函数的栈帧从 0x38 改成了 0x48）：第 2 步两个版本退出码 0；第 4 步 `MyCampaign` 0 次命中、退出码 1；第 5 步 `MyCampaign` 修成 `48 83 EC 48 …`（FIX高，放宽特征码直接命中、指令对齐一致），apply 后再校验退出码 0。完整输出在 guest 的 `DD.ModLoader/build/u1d/sdk/`。

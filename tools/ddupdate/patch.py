@@ -77,13 +77,56 @@ def set_evidence(text, ev, pattern, at, read):
     return _replace(text, "DD_EVIDENCE", start, end, args)
 
 
-def add_known_build(text, sha1, label):
-    line = f'DD_KNOWN_BUILD("{sha1}", "{label}")'
-    matches = list(re.finditer(r"^DD_KNOWN_BUILD\(.*\)[ \t]*$", text, re.M))
+def add_known_build(text, sha1, label, line=None):
+    line = line or f'DD_KNOWN_BUILD("{sha1}", "{label}")'
+    matches = list(re.finditer(r"^DD_(?:KNOWN|CANDIDATE)_BUILD\(.*\)[ \t]*$", text, re.M))
     if matches:
         pos = matches[-1].end()
         return text[:pos] + "\n" + line + text[pos:]
     return text.rstrip("\n") + "\n" + line + "\n"
+
+
+_CANDIDATE_LINE = r'^DD_CANDIDATE_BUILD\(\s*"{sha}"\s*,\s*"[^"]*"\s*\)[ \t]*$'
+
+
+def set_candidate_build(text, sha1, label):
+    """写候选记录（U1 修复 FF，格式是 FE 定的 DD_CANDIDATE_BUILD("<SHA1>", "<版本名>")）：这个 SHA1 已有一行时换掉（版本名可能
+    变了），没有时放在最后一个 DD_KNOWN_BUILD 之后（没有 DD_KNOWN_BUILD 时放在文件末尾）。每个 SHA1 至多一行。"""
+    line = f'DD_CANDIDATE_BUILD("{sha1}", "{label}")'
+    pattern = re.compile(_CANDIDATE_LINE.format(sha=re.escape(sha1)), re.M | re.I)
+    if pattern.search(text):
+        return pattern.sub(line, text, count=1)
+    return add_known_build(text, sha1, label, line=line)
+
+
+def convert_candidate_build(text, sha1, label):
+    """accept 把这个 SHA1 的候选记录原地换成同参数的 DD_KNOWN_BUILD。返回 (新文本, 换了没有)。"""
+    pattern = re.compile(_CANDIDATE_LINE.format(sha=re.escape(sha1)), re.M | re.I)
+    if not pattern.search(text):
+        return text, False
+    return pattern.sub(f'DD_KNOWN_BUILD("{sha1}", "{label}")', text, count=1), True
+
+
+def line_edits(old, new):
+    """两份文本（换行按 LF）逐行的改动：[{"at": 改之前的行号（从 1 起）, "before": [行...], "after": [行...]}]。accept 记进确认记录，
+    事后按它把 accept 之后的清单还原成确认时的清单（confirm.audit）。"""
+    a, b = old.replace("\r\n", "\n").split("\n"), new.replace("\r\n", "\n").split("\n")
+    out = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag != "equal":
+            out.append({"at": i1 + 1, "at_after": j1 + 1, "before": a[i1:i2], "after": b[j1:j2]})
+    return out
+
+
+def undo_edits(new, edits):
+    """line_edits 的反操作：从改之后的文本还原改之前的文本。对不上（改之后的文本又被改过）时抛 ValueError。"""
+    lines = new.replace("\r\n", "\n").split("\n")
+    for e in sorted(edits, key=lambda e: e["at_after"], reverse=True):
+        j = e["at_after"] - 1
+        if lines[j:j + len(e["after"])] != e["after"]:
+            raise ValueError(f"第 {e['at_after']} 行起和 accept 时写的内容不同")
+        lines[j:j + len(e["after"])] = e["before"]
+    return "\n".join(lines)
 
 
 def diff(old, new, path):

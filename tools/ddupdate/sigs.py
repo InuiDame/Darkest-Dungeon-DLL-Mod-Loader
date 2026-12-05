@@ -221,7 +221,9 @@ def check_hook(image, cs, sig, res, foreign, label):
         res.fail(f"命中位置不是函数入口（在 {primary:X} 开始的函数里，+{rva - primary:#x}）", "entry")
     targets, chunks = branch_targets(image, cs, rva)
     if chunks == 0:
-        res.notes.append("入口不在异常目录记录的函数里，没有检查跳进偷取范围的分支")
+        # U1 修复 FC（审核 B 备注 11）：原来只记一笔、照样判通过。入口不在异常目录里时既看不出命中是不是函数入口，也没法查
+        # 跳进偷取范围的分支，给不出结论不算通过。只有 verify 做（DDCore 运行时照样放行，C++/Python 对照按 static 类别单列）
+        res.fail("入口不在异常目录记录的函数里，看不出是不是函数入口，也没法检查跳进偷取范围的分支", "static")
     inside = sorted(t for t in targets if rva < t < rva + steal)
     if inside:
         res.fail(f"函数内有分支跳进偷取范围 {[hex(t) for t in inside]}", "static")

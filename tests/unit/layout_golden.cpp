@@ -144,6 +144,7 @@ static_assert(kListenerEntrySize == 0x28);  // events/system.cpp kEntrySize
 static_assert(kListenerEntryListener == 0x08);  // events/system.cpp kEntryListener
 static_assert(kListenerEntryActive == 0x10);  // events/system.cpp kEntryActive
 static_assert(kQueryListenerEntrySize == 0x18);  // events/system.cpp kQueryEntrySize
+static_assert(kQueryListenerEntryListener == 0x08 && kQueryListenerEntryActive == 0x10);  // U1 修复 FE：Query 表项的字段拆成单独的项，值和原来共用的 kEntryListener、kEntryActive 相同
 static_assert(kVtSlotDeathsDoor == 40);  // events/system.cpp kVtSlotDeathsDoor
 static_assert(kVtSlotDead == 43);  // events/system.cpp kVtSlotDead
 static_assert(kAttackPerformer == 0x20);  // events/system.cpp kAttackPerformer
@@ -158,6 +159,7 @@ static_assert(kEffectName == 0);  // events/system.cpp EffectApplyDetour：Effec
 static_assert(kEffectNameCap == 64);  // events/system.cpp EffectApplyDetour 的 memcpy(effectName, effect, 64)
 static_assert(kStdVectorLast == 8);  // events/system.cpp VecLast 的 ReadPtr(vec, 8)
 static_assert(kClassNameStride == 0x80);  // events/system.cpp 类名表的 i * 0x80；game/game.cpp Query 类名表的 i * 0x80
+static_assert(kQueryClassNameStride == 0x80);  // U1 修复 FE：Query 类名表的步长拆成单独的项，值和原来共用的 ClassNameStride 相同
 static_assert(kEventTime == 8);  // events/system.cpp HandleEventCallback 的 event + 8
 static_assert(kListenerPriority == 8);  // events/system.cpp LogListOrder / OrderSummary 的 listener + 8
 static_assert(kListenerFunction == 0x10);  // events/system.cpp FakeListener：vtable、priority、pad 之后的 funcStorage

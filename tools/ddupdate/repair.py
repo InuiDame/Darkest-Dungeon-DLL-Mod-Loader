@@ -10,9 +10,16 @@ repair（只读，--apply 才写清单）：
   5. 把补丁写进临时目录的清单副本，在新 exe 上跑一遍完整的 verify（预演）：修复过的项要通过，不通过的改成
      「需要人工」并从补丁里拿掉，再预演，直到稳定。
   6. 输出逐项报告（人读 report.txt、机器读 report.json）、清单的 unified diff、旧 -> 新 RVA 对照表（rva_map.tsv）。
-     --apply 把补丁写进清单文件（--tree 时写进那个目录下的副本），再跑一遍 verify。不改 DD_KNOWN_BUILD。
+     --apply 把补丁写进清单文件（--tree 时写进那个目录下的副本），再跑一遍 verify。不改 DD_KNOWN_BUILD。U1 修复 FF：未知 exe
+     的 --apply 要 --label，同时写候选记录 DD_CANDIDATE_BUILD("<SHA1>", "<版本名>")（重新构建以后测试目录里可以按候选版本运行，
+     拿到 accept 要的结构化核对记录，ADR 0036「候选版本」）；插件的 --sigs 不写。
   7. 同组升级（U1 修复 FB，审核 A 的 S4）：DD_GROUP 的组里有 RUNTIME 项的值变了（或需要人工）、有特征码被重新定位
-     （或需要人工）时，组里没有运行时依据的项（NONE、OFFLINE）改成 manual，原因写明是哪个成员变了。
+     （或需要人工）时，组里没有运行时依据的项（NONE、OFFLINE）改成 manual，原因写明是哪个成员变了。U1 修复 FC：RUNTIME 项
+     只是依据模式重新生成也算变了（应修 5）；只有位置型依据的 RUNTIME 项（DD_POSITIONAL）没修的改成 manual、修过的留在
+     补丁里但要求 accept 时确认（阻断 2）。
+  8. 参照的基线（U1 修复 FC，审核 B 的应修 1）：只用已知版本的基线（verify.usable_baselines），--baseline 给的也一样。
+  9. 字段重叠（U1 修复 FC，阻断 2）：预演 verify 报同一结构里字段重叠时，两项都不是需要人工就都改成 manual（修过的从补丁
+     里拿掉）；其中一项本来需要人工（值可能是旧的）时重叠记在它上面，另一项的修复保留。
 状态：ok（不用修）、repaired-高、repaired-中、manual（需要人工，列出候选和原因）。
 退出码：0 没有 manual；1 只有可选项 manual；2 有必需项 manual；3 参数或清单有错。
 
@@ -23,10 +30,19 @@ accept（U1 修复 FB 重写，审核 A 的 B2、S4、B1）：把 exe 的 SHA1 �
     离线依据不过（OFFLINE 项，或 RUNTIME 项上挂的离线检查）。这些要先修（repair 或人工改清单），--allow-optional 不管用。
   - --allow-optional 才接受：运行时自己会发现并停用的失效，即可选特征码失效（原因全是命中、解析、函数入口这类运行时也查
     的）和可选 RUNTIME 项的运行时依据不成立。
-  - --confirm <清单> 才接受：全部 NONE 项、同组升级的项（verify 的「同组有变化」）、依据位置无法确认的项。清单逐项写
-    method（怎么核实的）和 evidence（证据路径，相对工作区根目录或 DD.ModLoader，或绝对路径，要存在），sha1 要等于这个
-    exe。--confirm-template <文件> 生成要填的清单（每项附上原因和 DD_UNVERIFIED 的说明），不接受。接受时清单复制到
-    基线目录的 confirm/<版本名>.json，和基线、DD_KNOWN_BUILD 一起进仓库，可以追溯。
+  - --confirm <清单> 才接受：全部 NONE 项、同组升级的项（verify 的「同组有变化」，含只有位置型依据的 RUNTIME 项）、依据
+    位置无法确认的项。确认清单的格式和核对规则在 confirm.py（U1 修复 FC，审核 B 的应修 2、3：绑定 SHA1、清单哈希、项名
+    和值，核实方式是固定词表，证据文件要存在并记下 sha256，运行日志要认得格式、对得上 exe、出现对应的主题，反汇编复核要
+    核对指令里的位移，一份证据可以确认一组项）。--confirm-template <文件> 生成要填的清单，不接受（另有一律拒绝、要
+    --allow-optional 的项时退出码 2）。接受时记录写进基线目录的 confirm/<版本名>.json（确认人、时间、每项的证据和 sha256），
+    和基线、DD_KNOWN_BUILD 一起进仓库。
+  U1 修复 FC 另加：一律拒绝里多了字段重叠（overlap）、依据模式的结尾没有锚（anchor）、没有能用的基线（nobaseline、noref）；
+  同组有成员运行时不成立的（group）和运行时会发现的失效一样要 --allow-optional；accept 先做清单检查；版本名和别的已知版本
+  重名时要 --replace；主清单不能用 --out（基线、确认记录要和 DD_KNOWN_BUILD 在同一处）。
+  U1 修复 FD：group 类失效里成员是必需项的（verify 记 required，运行时按组规则 DDCore 整体停用）一律拒绝。
+  U1 修复 FF（审核 C 的阻断 1）：确认机制重写（confirm.py：候选运行的结构化记录、关联函数里的反汇编复核、DD_ATTEST 允许的人工声明）；
+  accept 是用户的步骤，写之前在终端里问一次（答 yes），--yes 只给 --tree 的副本和插件的 --sigs；候选记录原地换成 DD_KNOWN_BUILD，
+  清单哈希随之变，确认记录存确认时和接受后的哈希、signatures.inc 的逐行改动，audit 命令事后复查（confirm.audit）。
 
 blind：盲定位自测。以一个版本的基线为准、不用现有特征码扫描（放宽特征码这一手段也关掉，模式只用来在基线的
 旧函数里认出锚点指令——format 2 的基线直接存了下标，用不到模式），只靠调用图、锚点、指纹搜索在另一个 exe 里找
@@ -35,6 +51,7 @@ selftest（U1d）直接调用 blind_compare。
 """
 import datetime
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -42,6 +59,7 @@ from pathlib import Path
 
 from . import align
 from . import baseline as baseline_mod
+from . import confirm as confirm_mod
 from . import evidence as evidence_mod
 from . import locate as locate_mod
 from . import manifest as manifest_mod
@@ -206,6 +224,12 @@ def run_repair(exe, paths, baselines, args, log):
     log(f"预检 verify：{before['result']}（退出码 {before['exit_code']}），{time.time() - started:.0f} 秒")
     sig_results = sigs_mod.resolve_all(image, manifest, label, foreign, cs)
     identity = before.get("identity", {})
+    # U1 修复 FC（审核 B 的应修 1）：--baseline 显式给的基线同样过 usable_baselines 的筛选（原来直接用 baselines[0]，
+    # 未知 exe 自己的基线可以绕过位置核对，四个错值判 ok）
+    given = baselines
+    baselines, rejected = verify_mod.usable_baselines(given, manifest, image)
+    for name, why in rejected:
+        log(f"不用基线 {name}：{why}")
     baseline = None
     if args.baseline:
         baseline = baselines[0] if baselines else None
@@ -222,7 +246,8 @@ def run_repair(exe, paths, baselines, args, log):
               "thresholds": thresholds(), "before": {"exit_code": before["exit_code"], "failures": before["failures"]},
               "sigs": {}, "layout": {}, "unverified": before.get("unverified", []), "rva_map": [], "patch": {}}
     if baseline is None:
-        raise manifest_mod.ManifestError("没有可用的基线")
+        raise manifest_mod.ManifestError("没有可用的基线（只有已知版本的基线能当参照）"
+                                         + "".join(f"；{name} {why}" for name, why in rejected))
     with open(baseline["path"], encoding="utf-8") as f:
         result["baseline"]["format"] = json.load(f).get("format")
 
@@ -331,7 +356,8 @@ def run_repair(exe, paths, baselines, args, log):
         after = dry_run(exe, paths, sig_text, layout_text, baselines, foreign)
     group_upgrade(manifest, layout_fixes, sig_records)
     result["after"] = {"exit_code": after["exit_code"], "failures": after["failures"], "result": after["result"],
-                       "group_flags": after.get("group_flags", {})} if after else None
+                       "group_flags": after.get("group_flags", {}), "groups": after.get("groups", {}),
+                       "overlaps": after.get("overlaps", [])} if after else None
     result["sigs"] = sig_records
     result["layout"] = {iid: fix.to_json() for iid, fix in layout_fixes.items()}
     old_sig_text = paths.sigs.read_text(encoding="utf-8")
@@ -348,7 +374,10 @@ def run_repair(exe, paths, baselines, args, log):
 
 
 def group_upgrade(manifest, layout_fixes, sig_records):
-    """S4：组里有 RUNTIME 项的值变了（或需要人工）、特征码被重新定位（或需要人工）时，组里 NONE、OFFLINE 项改成 manual。"""
+    """S4：组里有 RUNTIME 项的值变了、依据模式重新生成（U1 修复 FC，应修 5）、需要人工，或者特征码被重新定位、需要人工时，
+    组里 NONE、OFFLINE 项改成 manual；只有位置型依据的 RUNTIME 项（DD_POSITIONAL，U1 修复 FC，阻断 2）：没修的（依据成立、
+    值没变，例如字段换序后照样成立的 InstAmount）改成 manual，修过的（指令对齐确认了新位置）留在补丁里，加一条原因，
+    verify 的「同组有变化」和 accept 的确认清单照样要求人工确认。"""
     for group in manifest.groups.values():
         triggers = []
         for member in group.members:
@@ -358,6 +387,8 @@ def group_upgrade(manifest, layout_fixes, sig_records):
                     continue
                 if fix.status.startswith("repaired") and fix.new is not None:
                     triggers.append(f"{member} {fix.old:#x} → {fix.new:#x}")
+                elif fix.status.startswith("repaired"):
+                    triggers.append(f"{member} 的依据模式重新生成")
                 elif fix.status == "manual":
                     triggers.append(f"{member} 需要人工")
             elif member in sig_records:
@@ -369,12 +400,27 @@ def group_upgrade(manifest, layout_fixes, sig_records):
         if not triggers:
             continue
         for member in group.members:
-            if member not in manifest.items or manifest.items[member].check == "RUNTIME":
+            if not verify_mod.flagged_member(manifest, member):
                 continue
             fix = layout_fixes.get(member)
             if fix is None:
                 continue
-            why = (f"同组 {group.id}（{group.text}）变了：{verify_mod.trigger_text(triggers)}。这一项没有运行时依据，"
+            others = [t for t in triggers if not t.startswith(f"{member} ")]
+            if not others:
+                continue
+            if manifest.items[member].check == "RUNTIME":
+                why = (f"同组 {group.id}（{group.text}）变了：{verify_mod.trigger_text(others)}。这一项只有位置型的运行时依据"
+                       f"（{manifest.positional[member]}），同组的字段换序时依据照样成立、值是错的，要人工核实（审核 B 的阻断 2）")
+                if fix.status.startswith("repaired"):
+                    fix.notes.append(why + "；修复值留在补丁里，accept 时要逐项确认")
+                    continue
+                if fix.status != "manual":
+                    fix.status = "manual"
+                    fix.confidence = None
+                    fix.new = None
+                fix.reasons.append(why)
+                continue
+            why = (f"同组 {group.id}（{group.text}）变了：{verify_mod.trigger_text(others)}。这一项没有运行时依据，"
                    "要人工核实（审核 A 的 S4）")
             if fix.status != "manual":
                 fix.status = "manual"
@@ -450,11 +496,34 @@ def reconcile(after, before, manifest, patches, sig_records, layout_fixes):
             rec["status"] = "manual"
             rec["reasons"].append(why)
             changed = True
-    # 依据位置无法确认（B1，verify 的 unconfirmed）：修过的项、没修的项都改成 manual
-    for f in after.get("failures", []):
-        if f["severity"] != "unconfirmed":
+    # 同一结构里字段重叠（U1 修复 FC，审核 B 的阻断 2）：修复不能产生重叠的值。两项都不是需要人工时（例如 duration 修到了
+    # 没动的 amount 的偏移上），两项都改成 manual，修过的那一项从补丁里拿掉；其中一项本来就是需要人工（值没修、可能是旧的，
+    # 例如一串 int 复制里位置无法确认的 InstSource）时，重叠记在那一项上，另一项的修复保留（它的值另有依据确认），
+    # apply 之后 verify 照样报重叠，要人工把那一项改对
+    for o in after.get("overlaps", []):
+        names = [n for n in o["items"] if n in layout_fixes]
+        stale = [n for n in names if layout_fixes[n].status == "manual"]
+        why = f"修复后的预演 verify 字段重叠：{o['why']}"
+        if stale:
+            for n in names:
+                if n in stale:
+                    if why not in layout_fixes[n].reasons:
+                        layout_fixes[n].reasons.append(why + "（这一项需要人工，值可能是旧的）")
+                elif why not in layout_fixes[n].notes:
+                    layout_fixes[n].notes.append(why + "；重叠的另一项需要人工，这一项的修复保留")
             continue
-        why = f"修复后的预演 verify 无法确认：{f['why']}"
+        for n in names:
+            fix = layout_fixes[n]
+            if fix.status not in ("manual", "unverified"):
+                fix.status = "manual"
+                fix.reasons.append(why)
+                changed = True
+    # 依据位置无法确认（B1，verify 的 unconfirmed）、模式结尾没有锚（U1 修复 FC，阻断 3）：修过的项、没修的项都改成 manual
+    for f in after.get("failures", []):
+        if f["severity"] not in ("unconfirmed", "anchor"):
+            continue
+        what = {"unconfirmed": "无法确认", "anchor": "模式结尾没有锚"}[f["severity"]]
+        why = f"修复后的预演 verify {what}：{f['why']}"
         fix = layout_fixes.get(f["name"])
         if fix is not None and fix.status not in ("manual", "unverified"):
             fix.status = "manual"
@@ -478,6 +547,12 @@ def reconcile(after, before, manifest, patches, sig_records, layout_fixes):
             continue
         # 原来成立、修了特征码之后不成立：怪到依据用的那条修过的特征码上
         if before.get("layout", {}).get(iid, {}).get("status") != "ok":
+            # U1 修复 FC：原来就不成立、修复后的预演 verify 仍然不成立的项（例如 rel 指向的项被改回需要人工、离线检查跟着
+            # 不过），原来留着 ok，预演 verify 剩下的失效没有对应的需要人工
+            if fix.status not in ("manual", "unverified"):
+                fix.status = "manual"
+                fix.reasons.append("修复后的预演 verify 仍不过：" + "；".join(r["problems"]))
+                changed = True
             continue
         for ev in manifest.items[iid].evidence:
             if ev.sig in patches:
@@ -722,6 +797,36 @@ def render(result):
     return "\n".join(lines) + "\n"
 
 
+def _file_sha1(path):
+    import hashlib
+    return hashlib.sha1(Path(path).read_bytes()).hexdigest()
+
+
+def candidate_label_problem(manifest, sha1, label):
+    """--apply 写候选记录之前的检查（U1 修复 FF）。返回 (问题或 None, 要写的版本名或 None)。已知版本不写候选记录。"""
+    if sha1 in manifest.known_builds:
+        return None, None
+    label = label or manifest.candidate_builds.get(sha1)
+    if not label:
+        return ("未知版本 --apply 要用 --label 给出版本名：repair 同时写候选记录 DD_CANDIDATE_BUILD(\"<SHA1>\", \"<版本名>\")，"
+                "accept 用同一个版本名把它换成 DD_KNOWN_BUILD"), None
+    if not re.fullmatch(r"[A-Za-z0-9_\-.]+", label):
+        return f"版本名 {label!r} 只能用字母、数字、_ - .（它也是基线的文件名）", None
+    return None, label
+
+
+def write_candidate(paths, sha1, label, out):
+    """把候选记录写进 signatures.inc（U1 修复 FF；格式是 FE 定的，见 signatures.inc 末尾的说明）。"""
+    text = paths.sigs.read_text(encoding="utf-8")
+    new_text = patch_mod.set_candidate_build(text, sha1, label)
+    if new_text != text:
+        patch_mod.write_keep_newlines(paths.sigs, new_text)
+        out.write(patch_mod.diff(text, new_text, paths.rel_sigs))
+    out.write(f"候选记录 DD_CANDIDATE_BUILD(\"{sha1}\", \"{label}\")：{'已写入' if new_text != text else '已经有了'} {paths.sigs}。"
+              "重新构建 DDCore 以后，这个 exe 在测试目录里可以按候选版本运行（rig.py deploy candidate、run --candidate，"
+              "ADR 0036「候选版本」）；accept 之前它仍是未知版本\n")
+
+
 def cmd_repair(args, out):
     paths = Paths(args)
     try:
@@ -732,11 +837,21 @@ def cmd_repair(args, out):
     if not Path(args.exe).is_file():
         out.write(f"exe 不存在：{args.exe}\n")
         return EXIT_ERROR
+    cand_label = None
+    if args.apply and not paths.plugin:
+        try:
+            why, cand_label = candidate_label_problem(paths.load(), _file_sha1(args.exe), getattr(args, "label", None))
+        except manifest_mod.ManifestError as e:
+            out.write(f"repair 没有开始：{e}\n")
+            return EXIT_ERROR
+        if why:
+            out.write(f"repair 没有开始：{why}\n")
+            return EXIT_ERROR
     log = (lambda text: out.write(f"[repair] {text}\n"))
     try:
         result = run_repair(args.exe, paths, baselines, args, log)
     except manifest_mod.ManifestError as e:
-        out.write(f"清单解析失败：{e}\n")
+        out.write(f"repair 没有开始：{e}\n")
         return EXIT_ERROR
     out_dir = Path(args.out) if args.out else REPAIR_DIR / result["exe"]["sha1"][:12]
     write_outputs(result, out_dir, out)
@@ -746,11 +861,14 @@ def cmd_repair(args, out):
         patch_mod.write_keep_newlines(paths.sigs, sig_text)
         if layout_text is not None and paths.layout:
             patch_mod.write_keep_newlines(paths.layout, layout_text)
-        out.write(f"已写入 {paths.sigs}" + (f"、{paths.layout}" if paths.layout else "") + "，重新 verify：\n")
+        out.write(f"已写入 {paths.sigs}" + (f"、{paths.layout}" if paths.layout else "") + "\n")
+        if cand_label:
+            write_candidate(paths, result["exe"]["sha1"], cand_label, out)
+        out.write("重新 verify：\n")
         manifest = paths.load()
         report = verify_mod.verify_exe(args.exe, manifest, baselines, verify_mod.SECTIONS, sigs_mod.foreign_patches())
         verify_mod.print_report(report, manifest, out)
-        out.write("（--apply 不把版本记为已知；人工确认后运行 accept）\n")
+        out.write("（--apply 不把版本记为已知：重新构建、在测试目录里跑候选运行和候选场景，再由用户 accept，见 docs/06-workflow.md）\n")
     return code
 
 
@@ -761,16 +879,31 @@ CONFIRM_DIR = "confirm"
 
 def accept_gate(report, manifest):
     """按 accept 的规则（见文件开头）给 verify 的结论分类。返回 (一律拒绝的, --allow-optional 才接受的, 要人工确认的)：
-    前两个是 [(名字, 原因)]，最后一个是 {名字: [原因, ...]}。"""
+    前两个是 [(名字, 原因)]，最后一个是 {名字: [(种类, 原因), ...]}，种类是 none / group / unconfirmed（confirm.py 按种类
+    决定要不要写 verified_value）。"""
     blocking, runtime_only, confirm = [], [], {}
     for f in report["failures"]:
         name, sev, why = f["name"], f["severity"], f["why"]
-        if sev == "unconfirmed":
-            confirm.setdefault(name, []).append(f"依据位置无法确认：{why}")
+        if sev == "unconfirmed" and name in manifest.sigs:
+            # 特征码的同一性依据位置没法对照：确认清单只收清单项，要重新生成基线或改清单
+            blocking.append((name, f"特征码的同一性依据位置无法确认（基线可能比清单旧）：{why}"))
+        elif sev == "unconfirmed":
+            confirm.setdefault(name, []).append(("unconfirmed", f"依据位置无法确认：{why}"))
         elif sev == "required":
             blocking.append((name, f"必需项失效：{why}"))
         elif sev == "misbind":
             blocking.append((name, f"误绑定：{why}"))
+        elif sev == "overlap":
+            blocking.append((name, f"同一结构里字段重叠（至少一项的值是错的）：{why}"))
+        elif sev == "anchor":
+            blocking.append((name, f"依据模式的结尾没有锚（清单要改）：{why}"))
+        elif sev in ("nobaseline", "noref"):
+            blocking.append((name, f"没有参照，同一性和依据位置没法核对（只有已知版本的基线能当参照）：{why}"))
+        elif sev == "group" and f.get("required"):
+            # U1 修复 FD：必需项被组规则拖下，运行时 DDCore 整体停用，和必需项失效一样不接受
+            blocking.append((name, f"同组有成员在运行时不成立，这一项是必需项，按组规则 DDCore 整体停用：{why}"))
+        elif sev == "group":
+            runtime_only.append((name, f"同组有成员在运行时不成立，整组停用（运行时同样按组停用）：{why}"))
         elif name in manifest.sigs:
             r = report["sigs"].get(name, {})
             if r.get("runtime_detectable"):
@@ -787,73 +920,75 @@ def accept_gate(report, manifest):
                 blocking.append((name, f"离线依据不过（运行时核对不了，已知版本上不会停用）：{why}"))
     for iid, item in manifest.items.items():
         if item.check == "NONE":
-            confirm.setdefault(iid, []).append(f"没有静态依据：{item.unverified}")
+            confirm.setdefault(iid, []).append(("none", f"没有静态依据：{item.unverified}"))
     for iid, why in report.get("group_flags", {}).items():
-        confirm.setdefault(iid, []).extend(why)
+        confirm.setdefault(iid, []).extend(("group", w) for w in why)
     return blocking, runtime_only, confirm
-
-
-def _evidence_paths(text):
-    """证据路径：分号分隔，相对工作区根目录（guest 的 D:/workplace）、DD.ModLoader，或绝对路径。返回 [(路径, 是否存在)]。"""
-    out = []
-    for part in [x.strip() for x in str(text).split(";") if x.strip()]:
-        found = any(p.exists() for p in (Path(part), ROOT / part, PROJECT / part))
-        out.append((part, found))
-    return out
-
-
-def confirm_template(report, manifest, image, label, confirm):
-    return {"tool": "dd_update accept 的确认清单（U1 修复 FB，审核 A 的 S4、B1）", "sha1": image.sha1, "label": label,
-            "说明": "每项写 method（怎么核实的：探针、test_events、对照反汇编……）和 evidence（证据的路径，分号分隔，相对 "
-                    "D:\\workplace 或 DD.ModLoader，或绝对路径，accept 时要存在）。why 是这一项为什么要确认，不用改。"
-                    "全部填好后 accept --confirm 这个文件；接受时它复制到基线目录的 confirm/<版本名>.json 进仓库",
-            "items": {iid: {"why": why, "method": "", "evidence": ""} for iid, why in sorted(confirm.items())}}
-
-
-def check_confirm(path, image, confirm):
-    """读确认清单并核对。返回 (清单 dict, 问题列表)。"""
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        return None, [f"确认清单读不了：{e}"]
-    problems = []
-    if str(data.get("sha1", "")).lower() != image.sha1:
-        problems.append(f"确认清单的 sha1 {data.get('sha1')} 不是这个 exe 的 {image.sha1}")
-    items = data.get("items") or {}
-    for iid in sorted(confirm):
-        entry = items.get(iid)
-        if not isinstance(entry, dict):
-            problems.append(f"{iid}：清单里没有这一项")
-            continue
-        if not str(entry.get("method", "")).strip():
-            problems.append(f"{iid}：没写 method（怎么核实的）")
-        paths = _evidence_paths(entry.get("evidence", ""))
-        if not paths:
-            problems.append(f"{iid}：没写 evidence（证据路径）")
-        for part, found in paths:
-            if not found:
-                problems.append(f"{iid}：证据路径不存在：{part}")
-    return data, problems
 
 
 def cmd_accept(args, out):
     paths = Paths(args)
-    manifest = paths.load()
+    if getattr(args, "yes", False) and paths.tree is None and not paths.plugin:
+        # U1 修复 FF：accept 是用户的步骤。主清单不能跳过交互确认（代理和脚本只在 --tree 的副本里跑 accept）
+        out.write("不接受：仓库里的主清单不能用 --yes（accept 是用户的步骤，要在终端里交互确认；代理和脚本只在 --tree 的副本里跑）\n")
+        return EXIT_ERROR
+    try:
+        manifest = paths.load()
+    except manifest_mod.ManifestError as e:
+        out.write(f"清单解析失败：{e}\n")
+        return EXIT_ERROR
+    problems = manifest_mod.lint(manifest, require_deps=not paths.plugin)
+    if problems:
+        # U1 修复 FC：accept 原来不做清单检查，锚定、结构声明不合格的清单也能被记为已知版本
+        out.write(f"不接受：清单有 {len(problems)} 个问题：\n" + "".join(f"  {p}\n" for p in problems[:40]))
+        return EXIT_ERROR
+    if args.out and not paths.plugin:
+        # 审核 B 备注 6：主清单的基线和确认记录跟着清单走（仓库，或 --tree 的副本），--out 会把它们和 DD_KNOWN_BUILD 写到两处
+        out.write("主清单的 accept 不能用 --out（基线、确认记录要和 DD_KNOWN_BUILD 在同一处，用 --tree 指定副本）\n")
+        return EXIT_ERROR
     baselines = paths.baselines(args.baseline)
     image = Image(args.exe)
     report = verify_mod.verify_exe(args.exe, manifest, baselines, verify_mod.SECTIONS, sigs_mod.foreign_patches())
     verify_mod.print_report(report, manifest, out)
-    label = args.label or manifest.known_builds.get(image.sha1)
+    known = manifest.known_builds.get(image.sha1)
+    candidate = manifest.candidate_builds.get(image.sha1)
+    if known and args.label and args.label != known:
+        out.write(f"不接受：这个 exe 已经是已知版本 {known}，--label {args.label} 和它不同\n")
+        return EXIT_ERROR
+    if candidate and args.label and args.label != candidate:
+        # U1 修复 FF：候选记录的版本名就是 accept 的版本名（repair --apply --label 写的）
+        out.write(f"不接受：候选记录 DD_CANDIDATE_BUILD 里这个 exe 的版本名是 {candidate}，--label {args.label} 和它不同"
+                  "（要换版本名就重新 repair --apply --label、重新构建、重新跑候选运行）\n")
+        return EXIT_ERROR
+    label = args.label or known or candidate
+    if candidate and not known:
+        out.write(f"   候选版本 {candidate}（repair --apply 写的 DD_CANDIDATE_BUILD）：accept 把它换成 DD_KNOWN_BUILD\n")
+    clash = [sha for sha, name in manifest.known_builds.items() if name == label and sha != image.sha1]
+    if label and clash and not args.replace:
+        # 审核 B 备注 6：不带 --replace 会出现两个同名的 DD_KNOWN_BUILD，同名基线被覆盖
+        out.write(f"不接受：版本名 {label} 已经是 {clash[0]} 的，换一个 --label，或者确实要换掉旧版本时加 --replace\n")
+        return EXIT_ERROR
     blocking, runtime_only, confirm = accept_gate(report, manifest)
     template = getattr(args, "confirm_template", None)
     if template:
-        data = confirm_template(report, manifest, image, label, confirm)
+        data = confirm_mod.template(report, manifest, image, label, confirm, paths.sigs, paths.layout)
         Path(template).parent.mkdir(parents=True, exist_ok=True)
         Path(template).write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        out.write(f"确认清单模板：{template}（{len(confirm)} 项要填 method 和 evidence）；没有接受\n")
-        if blocking or runtime_only:
-            out.write(f"注意：另有 {len(blocking)} 项一律拒绝、{len(runtime_only)} 项要 --allow-optional，见下面 accept 的结论\n")
-        return EXIT_OK
+        stuck = sorted(i for i, e in data["items"].items() if "注意" in e["can"])
+        out.write(f"确认清单模板：{template}（{len(confirm)} 项要确认）；没有接受\n")
+        if stuck:
+            out.write(f"注意：{len(stuck)} 项现在没有能用的核实方式，填好确认清单也接受不了：{', '.join(stuck[:20])}\n")
+        if blocking:
+            # 审核 B 备注 7：有一律拒绝的项时模板照样生成，但退出码 2
+            out.write(f"注意：另有 {len(blocking)} 项一律拒绝，填好确认清单也接受不了，先处理它们：\n"
+                      + "".join(f"  {name}：{why}\n" for name, why in blocking[:20]))
+            return EXIT_REQUIRED
+        if runtime_only:
+            # 审核 C 备注 4：只有要 --allow-optional 的项时 accept 带上它和 --confirm 就能接受，原来也返回 2、说「接受不了」
+            out.write(f"注意：另有 {len(runtime_only)} 项是运行时自己会发现、停用依赖它们的能力的失效，accept 时要加 --allow-optional：\n"
+                      + "".join(f"  {name}：{why}\n" for name, why in runtime_only[:20]))
+            return EXIT_OPTIONAL
+        return EXIT_REQUIRED if stuck else EXIT_OK
     if blocking:
         out.write(f"不接受：{len(blocking)} 项失效运行时发现不了，或者是必需项、误绑定，要先修（repair，或人工改清单），"
                   "--allow-optional 和 --confirm 都不管用：\n")
@@ -865,33 +1000,68 @@ def cmd_accept(args, out):
         out.write("".join(f"  {name}：{why}\n" for name, why in runtime_only))
         return EXIT_REQUIRED
     record = None
+    if not label:
+        out.write("未知版本要用 --label 给出版本名\n")
+        return EXIT_ERROR
     if confirm:
         if not args.confirm:
-            unconfirmed = sorted(n for n, why in confirm.items() if any(w.startswith("依据位置无法确认") for w in why))
+            unconfirmed = sorted(n for n, why in confirm.items() if any(k == "unconfirmed" for k, _w in why))
             grouped = sorted(n for n in report.get("group_flags", {}))
-            out.write(f"不接受：{len(confirm)} 项运行时核对不了，要逐项人工确认（--confirm <清单>）：NONE 项 "
+            out.write(f"不接受：{len(confirm)} 项运行时核对不了，要逐项确认（--confirm <清单>）：NONE 项 "
                       f"{sum(1 for i in manifest.items.values() if i.check == 'NONE')} 个，同组升级 {len(grouped)} 个"
                       + (f"（{', '.join(grouped[:12])}{' …' if len(grouped) > 12 else ''}）" if grouped else "")
                       + f"，依据位置无法确认 {len(unconfirmed)} 个"
                       + (f"（{', '.join(unconfirmed)}）" if unconfirmed else "")
-                      + "。先用 --confirm-template <文件> 生成清单，逐项核实、填好 method 和 evidence\n")
+                      + "。先用 --confirm-template <文件> 生成清单，逐项核实、填好 method、evidence（规则见 tools/ddupdate/confirm.py）\n")
             return EXIT_REQUIRED
-        record, problems = check_confirm(args.confirm, image, confirm)
+        record, problems, summary = confirm_mod.check(args.confirm, report, manifest, image, confirm, paths.sigs, paths.layout)
+        confirm_mod.print_summary(summary, out)
         if problems:
             out.write(f"不接受：确认清单 {args.confirm} 有 {len(problems)} 个问题：\n" + "".join(f"  {p}\n" for p in problems[:40])
                       + (f"  ……另有 {len(problems) - 40} 个\n" if len(problems) > 40 else ""))
             return EXIT_REQUIRED
-    if not label:
-        out.write("未知版本要用 --label 给出版本名\n")
+    # U1 修复 FF：accept 是用户的步骤。接受之前在终端里问一次；--yes 跳过（只给 --tree 的副本、插件的 --sigs 用，代理和自测只在副本里
+    # 跑 accept）。确认记录写明是不是交互确认的、标准输入是不是终端
+    who = confirm_mod.git_identity()
+    if who is None:
+        out.write("不接受：取不到 guest 的 git 身份（git config user.name / user.email），确认人记不下来\n")
         return EXIT_ERROR
+    main_manifest = paths.tree is None and not paths.plugin
+    if getattr(args, "yes", False):
+        answer, is_tty, interactive = "--yes", False, False
+    else:
+        attested = sorted((record or {}).get("attested", {}))
+        question = (f"确认人 {who}：把 {image.sha1}（版本名 {label}）记为已知版本"
+                    + (f"，确认 {len(record['items'])} 项（人工声明 {len(attested)} 项" + (f"：{', '.join(attested)}" if attested else "") + "）"
+                       if record else "")
+                    + "。输入 yes 接受：")
+        answer, is_tty = confirm_mod.ask(question, out)
+        interactive = answer is not None
+        if answer is None:
+            out.write("\n不接受：没有读到输入（accept 是用户的步骤，要在终端里运行并输入 yes；副本里可以用 --yes）\n")
+            return EXIT_ERROR
+        if answer != "yes":
+            out.write(f"不接受：输入的是 {answer!r}，不是 yes\n")
+            return EXIT_ERROR
     text = paths.sigs.read_text(encoding="utf-8")
+    layout_text = paths.layout.read_text(encoding="utf-8") if paths.layout and paths.layout.is_file() else None
     new_text = text
     if args.replace:
         lines = [ln for ln in new_text.splitlines(keepends=True)
                  if not (ln.startswith("DD_KNOWN_BUILD(") and f'"{label}"' in ln and image.sha1 not in ln)]
         new_text = "".join(lines)
+    converted = False
     if image.sha1 not in manifest.known_builds:
-        new_text = patch_mod.add_known_build(new_text, image.sha1, label)
+        new_text, converted = patch_mod.convert_candidate_build(new_text, image.sha1, label)
+        if not converted:
+            new_text = patch_mod.add_known_build(new_text, image.sha1, label)
+    # 清单哈希在这里变了（审核 C 之后 FE 的 2.2）：确认是按换之前的清单核对的，记下两边的哈希和逐行改动，事后 audit 能还原
+    hash_before = confirm_mod.manifest_sha256_text(text, layout_text)
+    hash_after = confirm_mod.manifest_sha256_text(new_text, layout_text)
+    edits = patch_mod.line_edits(text, new_text)
+    if confirm_mod.manifest_sha256_text(patch_mod.undo_edits(new_text, edits), layout_text) != hash_before:
+        out.write("不接受：accept 的逐行改动还原不出确认时的清单（工具的问题）\n")
+        return EXIT_ERROR
     if new_text != text:
         patch_mod.write_keep_newlines(paths.sigs, new_text)
         out.write(patch_mod.diff(text, new_text, paths.rel_sigs))
@@ -908,14 +1078,31 @@ def cmd_accept(args, out):
     if record is not None:
         record = dict(record)
         record["label"] = label
+        record["accepted_at"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        record["confirmation"] = {"by": who, "interactive": interactive, "stdin_is_terminal": is_tty, "answer": answer,
+                                  "main_manifest": main_manifest}
+        record["manifest_sha256"] = hash_after
+        record["candidate_converted"] = converted
+        record["accept_edit"] = edits
         record["accepted"] = {"date": datetime.date.today().isoformat(), "allow_optional": bool(args.allow_optional),
                               "runtime_only_failures": [name for name, _why in runtime_only],
-                              "items": len(confirm)}
+                              "items": len(confirm), "confirm_file": str(args.confirm),
+                              "confirm_file_sha256": confirm_mod.sha256_file(args.confirm)}
         confirm_path = out_dir / CONFIRM_DIR / f"{label}.json"
         confirm_path.parent.mkdir(parents=True, exist_ok=True)
         confirm_path.write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        out.write(f"确认记录：{confirm_path}（{len(confirm)} 项，和基线、DD_KNOWN_BUILD 一起进仓库）\n")
+        out.write(f"确认记录：{confirm_path}（{len(confirm)} 项，人工声明 {len(record.get('attested', {}))} 项；确认人 {who}，"
+                  f"{'交互确认' if interactive else '没有交互确认（--yes）'}；和基线、DD_KNOWN_BUILD 一起进仓库）\n")
+        if hash_before != hash_after:
+            out.write(f"清单哈希：确认时 {hash_before[:12]}…（候选运行的记录绑定它）→ 接受后 {hash_after[:12]}…；事后用 "
+                      f"dd_update.py audit {confirm_path} 复查\n")
     return EXIT_OK
+
+
+def cmd_audit(args, out):
+    """dd_update.py audit <确认记录>（U1 修复 FF）：在 accept 那次的清单上复查确认记录，规则见 confirm.audit。"""
+    paths = Paths(args)
+    return confirm_mod.audit(args.record, paths.sigs, paths.layout, out)
 
 
 # ---- 盲定位 ----
@@ -1114,18 +1301,19 @@ def cmd_blind(args, out):
 # ---- 给 selftest（U1d）的函数接口 ----
 
 def repair_exe(exe, tree=None, sigs=None, layout=None, baselines=None, apply=False, out=None, min_confidence="medium",
-               old_exe=None, workers=None, log=None):
+               old_exe=None, workers=None, log=None, label=None):
     """和 repair 命令相同，返回 (结果 dict, apply 之后的 verify 报告或 None)。tree 是源码目录的副本（清单在
     <tree>/core/src/game，基线默认 <tree>/tools/baseline）；baselines 是基线文件路径列表。结果的 exit_code、
-    summary、sigs[id].status、layout[id].status、patch、rva_map 见 report.json。"""
+    summary、sigs[id].status、layout[id].status、patch、rva_map 见 report.json。apply 且给了 label 时同时写候选记录
+    （U1 修复 FF；没给 label 时不写，给 selftest 的旧用法）。"""
     import argparse
+    import io
     ns = argparse.Namespace(exe=str(exe), tree=tree, sigs=sigs, layout=layout, baseline=baselines, apply=apply, out=out,
-                            min_confidence=min_confidence, old_exe=old_exe, expand_limit=EXPAND_LIMIT, workers=workers)
+                            min_confidence=min_confidence, old_exe=old_exe, expand_limit=EXPAND_LIMIT, workers=workers, label=label)
     paths = Paths(ns)
     log = log or (lambda text: None)
     result = run_repair(str(exe), paths, paths.baselines(baselines), ns, log)
     if out:
-        import io
         write_outputs(result, out, io.StringIO())
     report = None
     if apply:
@@ -1133,6 +1321,14 @@ def repair_exe(exe, tree=None, sigs=None, layout=None, baselines=None, apply=Fal
         patch_mod.write_keep_newlines(paths.sigs, sig_text)
         if layout_text is not None and paths.layout:
             patch_mod.write_keep_newlines(paths.layout, layout_text)
+        if label and not paths.plugin:
+            why, cand = candidate_label_problem(paths.load(), result["exe"]["sha1"], label)
+            if why:
+                raise manifest_mod.ManifestError(why)
+            if cand:
+                result["candidate_log"] = io.StringIO()
+                write_candidate(paths, result["exe"]["sha1"], cand, result["candidate_log"])
+                result["candidate_log"] = result["candidate_log"].getvalue()
         report = verify_mod.verify_exe(str(exe), paths.load(), paths.baselines(baselines), verify_mod.SECTIONS,
                                        sigs_mod.foreign_patches())
     return result, report
@@ -1159,7 +1355,9 @@ def add_parsers(sub):
     p.add_argument("--sigs", help="特征码文件（插件作者的，同 signatures.inc 的格式），这时默认不读布局清单")
     p.add_argument("--layout", help="布局清单")
     p.add_argument("--tree", help="源码目录（或它的副本）：清单从 <tree>/core/src/game 读写，基线从 <tree>/tools/baseline 读")
-    p.add_argument("--apply", action="store_true", help="把补丁写进清单文件（--tree 时写进副本），再跑一遍 verify")
+    p.add_argument("--apply", action="store_true", help="把补丁写进清单文件（--tree 时写进副本），未知版本同时写候选记录 "
+                   "DD_CANDIDATE_BUILD，再跑一遍 verify")
+    p.add_argument("--label", help="--apply 时候选记录的版本名（未知版本必填，accept 用同一个版本名）")
     p.add_argument("--out", help="报告目录，默认 DD.ModLoader/build/repair/<sha1 前 12 位>")
     p.add_argument("--min-confidence", choices=("high", "medium"), default="medium",
                    help="低于这个可信度的修复按需要人工处理（默认 medium：高和中都进补丁）")
@@ -1175,11 +1373,19 @@ def add_parsers(sub):
                    help="只放行运行时自己会发现并停用的失效（可选特征码失效、可选 RUNTIME 项的运行时依据不成立），别的失效照样拒绝")
     p.add_argument("--confirm", help="确认清单（JSON）：NONE 项、同组升级的项、依据位置无法确认的项逐项写核实方式和证据路径")
     p.add_argument("--confirm-template", help="生成要填的确认清单到这个文件，不接受")
+    p.add_argument("--yes", action="store_true", help="不在终端里问（只用于 --tree 的副本和插件的 --sigs；主清单的 accept 是用户的步骤，"
+                   "要交互确认）")
     p.add_argument("--baseline", action="append")
     p.add_argument("--sigs")
     p.add_argument("--layout")
     p.add_argument("--tree")
     p.add_argument("--out", help="基线目录，默认 tools/baseline（--tree 时是 <tree>/tools/baseline）")
+
+    p = sub.add_parser("audit", help="事后复查 accept 写的确认记录（清单哈希、accept 的改动、证据文件、运行记录）")
+    p.add_argument("record", help="确认记录：tools/baseline/confirm/<版本名>.json")
+    p.add_argument("--tree", help="accept 那次的源码目录（或副本），默认仓库")
+    p.add_argument("--sigs")
+    p.add_argument("--layout")
 
     p = sub.add_parser("blind", help="跨版本盲定位自测（不用现有特征码）")
     p.add_argument("--baseline", help="基线文件，默认两个方向都做：steam.json → 离线版、nosteam.json → Steam 版")

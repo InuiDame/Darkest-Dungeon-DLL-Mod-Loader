@@ -1,7 +1,9 @@
 #pragma once
 // 游戏布局常量：layout::k<id>，唯一来源是同目录的 layout.inc（格式、依据的语义和依赖表的词汇见它的开头）。
 // 这里只把常量和表展开成 constexpr；依据（DD_EVIDENCE、DD_OFFLINE、DD_UNVERIFIED）由 tools/dd_update.py verify
-// 和运行时核对读取，组（DD_GROUP）只给 tools/ddupdate 用，C++ 展开成空。改值只改 layout.inc，再跑 verify 和 dd_core_tests（tests/unit/layout_golden.cpp 对照旧值）。
+// 和运行时核对读取，组（DD_GROUP）由 tools/ddupdate 和运行时核对（layout_check.cpp，U1 修复 FD）读取，结构和宽度
+// （DD_STRUCT、DD_FIELDS）、位置型依据（DD_POSITIONAL）只给 tools/ddupdate 用，这里都展开成空。
+// 改值只改 layout.inc，再跑 verify 和 dd_core_tests（tests/unit/layout_golden.cpp 对照旧值）。
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,9 @@ inline constexpr std::uint32_t SRC_Y = 4;
 #undef DD_OFFLINE
 #undef DD_UNVERIFIED
 #undef DD_GROUP
+#undef DD_STRUCT
+#undef DD_FIELDS
+#undef DD_POSITIONAL
 #undef DD_LAYOUT_TYPE_OFFSET
 #undef DD_LAYOUT_TYPE_SIZE
 #undef DD_LAYOUT_TYPE_SLOT

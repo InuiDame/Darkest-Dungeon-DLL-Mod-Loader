@@ -13,7 +13,12 @@ target("dd_core_tests")
     add_files("unit/test_main.cpp", "unit/c_compat.c", "unit/layout_golden.cpp")
     add_files("../core/src/logic/*.cpp", "../core/src/hook/*.cpp", "../core/src/runtime/*.cpp", "../core/src/events/hub.cpp",
         "../core/src/game/phase_tracker.cpp", "../core/src/game/actors.cpp", "../core/src/guard.cpp",
-        "../core/src/combat/logic.cpp", "../core/src/persist/store.cpp", "../core/src/game/layout_check.cpp")
+        "../core/src/combat/logic.cpp", "../core/src/persist/store.cpp", "../core/src/game/layout_check.cpp",
+        "../core/src/candidate.cpp")
+    -- 审核 B 备注 1（U1 修复 FD）：内置主题的「写」归类（Topic::hooked）要用真实的主题注册代码测，事件系统、combat、persist
+    -- 的游戏侧实现也编进来（地址全空时只注册主题，不装 hook、不碰游戏）
+    add_files("../core/src/game/game.cpp", "../core/src/events/system.cpp", "../core/src/combat/combat.cpp",
+        "../core/src/persist/persist.cpp")
     add_syslinks("user32", "shlwapi")
 target_end()
 
@@ -97,7 +102,9 @@ target("test_events")
     set_values("dd.rc", "off")
     set_default(false)
     set_group("tests")
-    add_files("plugins/test_events.cpp")
+    -- U1 修复 FE：候选版本的核对记录要查清单项的值（layout_record.h），和 DDCore 同一份清单表
+    add_files("plugins/test_events.cpp", "../core/src/game/layout_check.cpp")
+    add_cxflags("/Zc:preprocessor", { tools = "cl" })
 target_end()
 
 -- P3 开工前逆向结论的运行探针：只读，核对启用 Mod 列表、名册、Actor 反查和修正后的字段
@@ -122,6 +129,19 @@ target_end()
 
 -- P4-0C 的运行探针：hook buff、effect、规则、tray、存档读写和技能执行，在主线程帧边界做少量主动测试
 -- （加、删测试 buff，施加 effect，运行时解析 effect/buff 文件），用法见 plugins/probe_p4.cpp 开头的注释
+-- U1 修复 FE：候选版本的布局探针。主菜单和进存档后遍历游戏的数据结构（UGC 列表、RTTI、名册、职业的技能表、Buff 库、effect map），
+-- 对没有静态依据的布局项做合理性检查，写结构化的核对记录（LAYOUT-RECORD）。地址用和 DDCore 同一份的 layout_check.cpp 在
+-- 运行中的映像上重新解析，常量取自 layout.h，只在候选模式下工作。用法见 docs/11-candidate-scenario.md
+target("probe_layout")
+    add_rules("dd.native")
+    set_values("dd.dkutil", "off")
+    set_values("dd.rc", "off")
+    set_default(false)
+    set_group("tests")
+    add_files("plugins/probe_layout.cpp", "../core/src/game/layout_check.cpp")
+    add_cxflags("/Zc:preprocessor", { tools = "cl" })
+target_end()
+
 target("probe_p4")
     add_rules("dd.native")
     set_values("dd.dkutil", "off")

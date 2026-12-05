@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <cwctype>
+#include <iterator>
 
 namespace ddc::game {
 
@@ -44,6 +47,55 @@ const KnownBuild kKnownBuilds[] = {
 #undef DD_ENTRY
 };
 
+// 候选版本（U1 修复 FE）：DD_CANDIDATE_BUILD 的默认定义（signatures.inc 的 #ifndef）在前两遍包含时已经生效，先 #undef。
+// 末尾的空项让表在没有候选记录时也不是零长数组
+#undef DD_CANDIDATE_BUILD
+const KnownBuild kCandidateBuilds[] = {
+#define DD_SIG(id, kind, req, steal, capture, pattern)
+#define DD_KNOWN_BUILD(sha, label)
+#define DD_ENTRY(id, bytes)
+#define DD_CANDIDATE_BUILD(sha, label) { sha, label },
+#include "signatures.inc"
+#undef DD_SIG
+#undef DD_KNOWN_BUILD
+#undef DD_ENTRY
+#undef DD_CANDIDATE_BUILD
+    { nullptr, nullptr },
+};
+
+std::string Lower(std::string text)
+{
+    for (auto& ch : text) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+bool SameIgnoreCase(const std::wstring& a, const wchar_t* b)
+{
+    const std::size_t n = std::wcslen(b);
+    if (a.size() != n) {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::towlower(a[i]) != std::towlower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string Narrow(const std::wstring& text)
+{
+    std::string out;
+    for (const wchar_t ch : text) {
+        out += ch < 0x80 ? static_cast<char>(ch) : '?';
+    }
+    return out;
+}
+
 }  // namespace
 
 const char* BuildLabel(const std::string& sha1)
@@ -54,6 +106,111 @@ const char* BuildLabel(const std::string& sha1)
         }
     }
     return nullptr;
+}
+
+const char* CandidateLabel(const std::string& sha1)
+{
+    for (const auto& build : kCandidateBuilds) {
+        if (build.sha1 && sha1 == build.sha1) {
+            return build.label;
+        }
+    }
+    return nullptr;
+}
+
+bool IsTestRigExe(const std::wstring& exePath, std::string* why)
+{
+    const auto fail = [&](const std::string& text) {
+        if (why) {
+            *why = text;
+        }
+        return false;
+    };
+    std::wstring path = exePath;
+    if (path.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        return fail("exe 在网络路径上");
+    }
+    if (path.rfind(L"\\\\?\\", 0) == 0) {
+        path = path.substr(4);
+    }
+    std::vector<std::wstring> parts;
+    std::wstring part;
+    for (const wchar_t ch : path + L"\\") {
+        if (ch == L'\\' || ch == L'/') {
+            if (part.empty()) {
+                continue;
+            }
+            if (part == L"." || part == L"..") {
+                return fail("路径里有 . 或 ..");
+            }
+            parts.push_back(part);
+            part.clear();
+        } else {
+            part += ch;
+        }
+    }
+    if (parts.size() < 7) {
+        return fail("路径太短，不是 …\\steamapps\\common\\<目录>\\_windows\\win64\\Darkest.exe");
+    }
+    const std::size_t n = parts.size();
+    if (!SameIgnoreCase(parts[n - 1], L"Darkest.exe") || !SameIgnoreCase(parts[n - 2], L"win64") ||
+        !(SameIgnoreCase(parts[n - 3], L"_windows") || SameIgnoreCase(parts[n - 3], L"_windowsnosteam"))) {
+        return fail("exe 不在 <游戏目录>\\_windows\\win64 或 _windowsnosteam\\win64 下");
+    }
+    if (!SameIgnoreCase(parts[n - 5], L"common") || !SameIgnoreCase(parts[n - 6], L"steamapps")) {
+        return fail("游戏目录不在 steamapps\\common 下");
+    }
+    const std::wstring& rig = parts[n - 4];
+    static const wchar_t kPrefix[] = L"DarkestDungeon_";
+    const std::size_t prefix = std::size(kPrefix) - 1;
+    bool ok = rig.size() > prefix && SameIgnoreCase(rig.substr(0, prefix), kPrefix);
+    for (std::size_t i = prefix; ok && i < rig.size(); ++i) {
+        const wchar_t ch = rig[i];
+        ok = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9') || ch == L'_' || ch == L'-';
+    }
+    if (!ok) {
+        return fail("游戏目录名 " + Narrow(rig) + " 不是测试目录（tools/rig.py 的 DarkestDungeon_<字母、数字、下划线、减号>），"
+            "真实安装是 DarkestDungeon");
+    }
+    return true;
+}
+
+CandidateDecision DecideCandidate(const CandidateInput& in)
+{
+    CandidateDecision out;
+    if (!in.envSet) {
+        return out;
+    }
+    const std::string sha1 = Lower(in.exeSha1);
+    if (Lower(in.envValue) != sha1 || sha1.size() != 40) {
+        out.ignored.push_back("开关的值 " + in.envValue + " 不是正在运行的 exe 的 SHA1 " + in.exeSha1);
+    }
+    std::string why;
+    if (!IsTestRigExe(in.exePath, &why)) {
+        out.ignored.push_back("exe 不在测试目录里（" + Narrow(in.exePath) + "：" + why + "）");
+    } else if (in.finalExePath.empty()) {
+        out.ignored.push_back("取不到 exe 的实际路径（GetFinalPathNameByHandleW），确认不了它不在真实安装里");
+    } else if (!IsTestRigExe(in.finalExePath, &why)) {
+        out.ignored.push_back("exe 的实际路径不在测试目录里（" + Narrow(in.finalExePath) + "：" + why + "，可能经联接指向别处）");
+    }
+    if (in.candidateLabel) {
+        out.label = in.candidateLabel;
+        out.record = std::string("DD_CANDIDATE_BUILD(\"") + sha1 + "\", \"" + in.candidateLabel + "\")";
+    } else if (in.knownLabel && in.assumeUnknown) {
+        out.label = in.knownLabel;
+        out.record = std::string("DD_KNOWN_BUILD(\"") + sha1 + "\", \"" + in.knownLabel +
+            "\")，按 DD_LAYOUT_ASSUME_UNKNOWN=1 当作候选记录（在已知版本上模拟候选运行）";
+    } else if (in.knownLabel) {
+        out.ignored.push_back(std::string("exe 已经是已知版本 ") + in.knownLabel + "，不需要候选开关（照旧按已知版本运行）");
+    } else {
+        out.ignored.push_back("构建里没有这个 SHA1 的 DD_CANDIDATE_BUILD（repair --apply 写进 signatures.inc 之后要重新构建 DDCore）");
+    }
+    out.active = out.ignored.empty();
+    if (!out.active) {
+        out.label.clear();
+        out.record.clear();
+    }
+    return out;
 }
 
 bool HookEntryBytes(const char* id, std::vector<std::uint8_t>& out)
@@ -125,6 +282,9 @@ bool Resolve(HMODULE exe, Addresses& out, ResolveReport& report)
     bool allRequired = true;
     std::vector<const std::uint8_t*> queryNameCandidates;
     const auto& defs = check::Signatures();
+    // 给不给地址只看 check::UsableSignatures（失效、同一性依据不成立、所在的组不成立都不给），dd_layout_compare 用同一个函数
+    // 输出被扣下的特征码，对照测试和单元测试核对它（U1 修复 FE，审核 C 应修 3 的 K4：原来这段判断写在这里，改坏了没有测试抓得到）
+    const std::vector<check::SigUse> uses = check::UsableSignatures(report.check, report.sigs);
     for (std::size_t index = 0; index < defs.size(); ++index) {
         const check::SigDef& sig = defs[index];
         const check::SigResult& result = report.sigs[index];
@@ -132,13 +292,8 @@ bool Resolve(HMODULE exe, Addresses& out, ResolveReport& report)
         if (sig.need == check::SigNeed::Loader) {
             continue;
         }
-        std::string problem = result.problem;
-        if (result.ok && std::find(report.check.misbound.begin(), report.check.misbound.end(), sig.id) != report.check.misbound.end()) {
-            problem = "同一性依据不成立，可能绑到了别的函数";
-        } else if (result.ok) {
-            problem.clear();
-        }
-        if (!problem.empty()) {
+        const std::string problem = index < uses.size() ? uses[index].problem : std::string("没有核对结论");
+        if (index >= uses.size() || !uses[index].usable) {
             char line[256];
             std::snprintf(line, sizeof(line), "%s（%s）", sig.id, problem.c_str());
             if (sig.need == check::SigNeed::Required) {
@@ -299,15 +454,15 @@ bool Resolve(HMODULE exe, Addresses& out, ResolveReport& report)
 
     // Query 类名表：候选里选表项全部以 Query 结尾的那张，项数就是类型数（和 check::ResolveSignatures 的选择同义，
     // 那边只给布局依据和对照测试用；这里只有一个候选时也核对内容）
-    static_assert(layout::kQueryClassCapacity == 64 && layout::kClassNameStride == 0x80,
+    static_assert(layout::kQueryClassCapacity == 64 && layout::kQueryClassNameStride == 0x80,
         "layout_check.cpp 的 SelectQueryClassNames 按 64 项、0x80 字节一项选表，改值时同步改那里");
     for (const auto* candidate : queryNameCandidates) {
         const char* table = reinterpret_cast<const char*>(candidate);
         std::size_t count = 0;
         bool allQuery = true;
         for (std::size_t i = 0; i < layout::kQueryClassCapacity; ++i) {
-            const char* name = table + i * layout::kClassNameStride;
-            const std::size_t length = strnlen(name, layout::kClassNameStride);
+            const char* name = table + i * layout::kQueryClassNameStride;
+            const std::size_t length = strnlen(name, layout::kQueryClassNameStride);
             if (length == 0) {
                 break;
             }

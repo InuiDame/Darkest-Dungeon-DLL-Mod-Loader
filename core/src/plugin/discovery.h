@@ -23,9 +23,4 @@ bool IsExcludedDllName(const std::wstring& lowerName);
 
 DiscoveryResult DiscoverPlugins(const std::wstring& gameRoot);
 
-// 配置文件解析（DDModLoader\cfg\DDModLoader.cfg），路径小写化后作键
-void LoadDllConfig(const std::wstring& path);
-// 返回 false 表示配置禁用。isNew 写入“不在 cfg 中”。
-bool DllEnabled(const std::wstring& fullPath, bool& isNew);
-
 }  // namespace ddc

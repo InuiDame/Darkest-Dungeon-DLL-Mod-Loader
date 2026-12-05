@@ -1,6 +1,7 @@
 #include "core.h"
 
 #include "../../common/pattern.h"
+#include "candidate.h"
 #include "combat/combat.h"
 #include "events/access.h"
 #include "events/system.h"
@@ -66,6 +67,10 @@ struct Core {
     std::string exeSha1;
     std::string buildLabel = "unknown";
     std::string svnRevision;
+    // 布局核对按哪种版本处理（U1 修复 FE）："known"、"candidate"（候选版本，ADR 0036）、"unknown"（含 DD_LAYOUT_ASSUME_UNKNOWN）
+    std::string layoutMode = "unknown";
+    bool candidate = false;
+    std::string candidateLabel;
     // 运行标识：本地启动时间加进程 id，写进 DDCore.log 和每个插件日志的第一行，
     // 场景检查脚本用它确认几份日志属于同一次运行（审核 C-S3）
     std::string runId;
@@ -518,6 +523,13 @@ const char* DD_CALL SvcModsDir() { return C().utf8ModsDir.c_str(); }
 const char* DD_CALL SvcLogDir() { return C().utf8LogDir.c_str(); }
 void* DD_CALL SvcImageBase() { return C().exe; }
 uint64_t DD_CALL SvcImageSize() { return C().imageSize; }
+// U1 修复 FE：候选版本的核对记录要绑定运行标识、清单哈希和模式（candidate.h）
+#ifndef DD_MANIFEST_SHA256
+#define DD_MANIFEST_SHA256 ""
+#endif
+const char* DD_CALL SvcRunId() { return C().runId.c_str(); }
+const char* DD_CALL SvcManifestSha256() { return DD_MANIFEST_SHA256; }
+const char* DD_CALL SvcLayoutMode() { return C().layoutMode.c_str(); }
 
 const char* DD_CALL SvcPluginPath(DDPluginHandle plugin)
 {
@@ -1625,7 +1637,7 @@ const DDHookService kHookService = { { sizeof(DDHookService), DD_SERVICE_HOOK_VE
 
 const DDGameInfoService kGameInfoService = { { sizeof(DDGameInfoService), DD_SERVICE_GAME_INFO_VERSION },
     &SvcCoreVersion, &SvcExeSha1, &SvcBuildLabel, &SvcSvnRevision, &SvcGameRoot, &SvcExeDir, &SvcModsDir, &SvcLogDir,
-    &SvcPluginPath, &SvcImageBase, &SvcImageSize };
+    &SvcPluginPath, &SvcImageBase, &SvcImageSize, &SvcRunId, &SvcManifestSha256, &SvcLayoutMode };
 
 const DDEventsService kEventsService = { { sizeof(DDEventsService), DD_SERVICE_EVENTS_VERSION }, &SvcEvSubscribe,
     &SvcEvUnsubscribe, &SvcEvTopicCount, &SvcEvTopicAt, &SvcEvTopicInfo, &SvcEvTopicAvailable, &SvcEvFieldAt,
@@ -1819,6 +1831,21 @@ void __fastcall UpdateStateDetour(void* app)
         }
     }
     c.origUpdateState(app);
+    // 候选版本的核对记录（U1 修复 FE）：每帧 hook 按 1 个参数转发了 600 次，游戏照常推进（同一个 App、状态在状态名表范围内）
+    if (cand::Active()) {
+        static void* firstApp = app;
+        static std::uint64_t calls = 0;
+        if (++calls == 600) {
+            const int last = *c.addr.stateLast;
+            const int next = *c.addr.stateNext;
+            const int names = static_cast<int>(c.addr.stateNames.size());
+            const bool ok = app == firstApp && last >= 0 && last < names && next >= 0 && next < names;
+            char text[200];
+            std::snprintf(text, sizeof(text), "转发 1 个参数调用了 600 次：rcx 一直是同一个 App（%s），last=%d、next=%d，状态名表 %d 项",
+                app == firstApp ? "是" : "否", last, next, names);
+            cand::Record("ProtoUpdateStateInternal", "frame_hook_forwards", text, ok);
+        }
+    }
 }
 
 // ---- 插件加载和回滚 ----
@@ -2061,7 +2088,7 @@ bool ApplyLayoutCheck(const game::ResolveReport& report, bool knownBuild)
     namespace check = game::check;
     auto& c = C();
     std::vector<check::PolicyLine> lines;
-    c.addr.gate = check::BuildGate(report.check, report.sigs, knownBuild, &lines);
+    c.addr.gate = check::BuildGate(report.check, report.sigs, knownBuild, &lines, c.candidate);
 
     const auto& evidence = check::Evidence();
     std::size_t evOk = 0, evFail = 0, evBlocked = 0;
@@ -2072,14 +2099,17 @@ bool ApplyLayoutCheck(const game::ResolveReport& report, bool knownBuild)
     for (const auto state : report.check.items) {
         counts[static_cast<std::size_t>(state)] += 1;
     }
+    // 组规则（U1 修复 FD）：不成立的组各有一行错误（BuildGate 的说明），这里只记个数
+    const std::size_t groupsFailed = static_cast<std::size_t>(
+        std::count_if(report.check.groups.begin(), report.check.groups.end(), [](const check::GroupResult& g) { return !g.ok; }));
     // 函数表在解析特征码之前建（HOOK 的入口检查要用），耗时算在扫描里
     LogInfo("布局核对：特征码 %zu 条扫描 %.1f ms（含函数表 %.1f ms）；运行时依据 %zu 条（成立 %zu、不成立 %zu、没法求值 %zu），求值 %.1f ms；"
-            "清单项 %zu 个（运行时核对通过 %zu、不成立 %zu、没法求值 %zu、只能离线核对 %zu、没有静态依据 %zu），%s",
+            "清单项 %zu 个（运行时核对通过 %zu、不成立 %zu、没法求值 %zu、只能离线核对 %zu、没有静态依据 %zu）；组 %zu 个（不成立 %zu），%s",
         report.sigs.size(), report.resolveMicros / 1000.0, report.check.tableMicros / 1000.0, evidence.size(), evOk, evFail, evBlocked,
         report.check.micros / 1000.0, report.check.items.size(), counts[static_cast<std::size_t>(check::ItemState::Ok)],
         counts[static_cast<std::size_t>(check::ItemState::Fail)], counts[static_cast<std::size_t>(check::ItemState::Blocked)],
         counts[static_cast<std::size_t>(check::ItemState::Offline)], counts[static_cast<std::size_t>(check::ItemState::Unverified)],
-        knownBuild ? "已知版本" : "未知版本");
+        report.check.groups.size(), groupsFailed, c.candidate ? "候选版本（按已知版本处理，仅限测试目录）" : (knownBuild ? "已知版本" : "未知版本"));
     for (std::size_t i = 0; i < evidence.size(); ++i) {
         const auto& r = report.check.evidence[i];
         if (r.status == check::EvStatus::Ok) {
@@ -2135,14 +2165,102 @@ void ApplyTopicGate()
             continue;
         }
         std::string reason;
-        // 「写」的主题：可写、可取消，或者背后装内联 hook、改虚表槽（ADR 0036，U1 修复 FA）
-        if (c.addr.gate.TopicOff(topic->name, topic->writable || topic->cancellable || topic->hooked, &reason)) {
+        // 「写」的主题：可写、可取消，或者背后装内联 hook、改虚表槽（ADR 0036，U1 修复 FA；归类见 events::GatedAsWrite）
+        if (c.addr.gate.TopicOff(topic->name, events::GatedAsWrite(*topic), &reason)) {
             hub.Gate(topic, reason);
             ++gated;
             LogWarn("布局核对：主题 %s 停用（%s）", topic->name.c_str(), reason.c_str());
         }
     }
     LogInfo("布局核对：按主题停用 %zu 个", gated);
+}
+
+// ---- 候选版本（U1 修复 FE，审核 C 的阻断 1；ADR 0036「候选版本」）----
+
+bool EnvFlagSet(const wchar_t* name)
+{
+    wchar_t flag[8] = {};
+    return GetEnvironmentVariableW(name, flag, 8) == 1 && flag[0] == L'1';
+}
+
+// exe 文件的实际路径（解开联接、符号链接）。取不到时为空
+std::wstring FinalPathOf(const std::wstring& path)
+{
+    const HANDLE file = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    std::wstring out(1024, L'\0');
+    const DWORD n = GetFinalPathNameByHandleW(file, out.data(), static_cast<DWORD>(out.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(file);
+    if (n == 0 || n >= out.size()) {
+        return {};
+    }
+    out.resize(n);
+    return out;
+}
+
+// 记录写在哪里：DDCore.log，INFO 级别（行首是时间和级别，tools/ddupdate/records.py 按标签找）
+void CandidateSink(const std::string& line)
+{
+    LogInfo("%s", line.c_str());
+}
+
+// 记录时在哪里：主菜单、城镇、地牢、战斗。读游戏的全局（SEH 保护），读不出来时写空
+const char* CandidateScene()
+{
+    auto& c = C();
+    __try {
+        if (!c.addr.campaignCurrent || !*c.addr.campaignCurrent) {
+            return "menu";
+        }
+        if (!c.addr.raidCurrent || !*c.addr.raidCurrent) {
+            return "town";
+        }
+        const auto* raid = static_cast<const std::uint8_t*>(*c.addr.raidCurrent);
+        const std::int32_t state = *reinterpret_cast<const std::int32_t*>(raid + game::layout::kRaidBattle + game::layout::kBattleState);
+        return state != 0 ? "battle" : "dungeon";
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return "";
+    }
+}
+
+// 启动时判定候选开关（在任何别的事之前，横幅要在日志开头）。只在设了 DD_LAYOUT_CANDIDATE 时算 SHA1
+void CandidateBoot()
+{
+    auto& c = C();
+    wchar_t value[64] = {};
+    const DWORD length = GetEnvironmentVariableW(L"DD_LAYOUT_CANDIDATE", value, 64);
+    if (length == 0) {
+        return;
+    }
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(c.exe, exePath, MAX_PATH);
+    c.exeSha1 = FileSha1(exePath);
+    game::CandidateInput in;
+    in.envSet = true;
+    in.envValue = length < 64 ? ToUtf8(value) : std::string("（太长）");
+    in.exeSha1 = c.exeSha1;
+    in.exePath = exePath;
+    in.finalExePath = FinalPathOf(exePath);
+    in.knownLabel = game::BuildLabel(c.exeSha1);
+    in.candidateLabel = game::CandidateLabel(c.exeSha1);
+    in.assumeUnknown = EnvFlagSet(L"DD_LAYOUT_ASSUME_UNKNOWN");
+    const auto decision = game::DecideCandidate(in);
+    if (!decision.active) {
+        for (const auto& why : decision.ignored) {
+            LogWarn("候选开关 DD_LAYOUT_CANDIDATE 被忽略：%s", why.c_str());
+        }
+        return;
+    }
+    c.candidate = true;
+    c.candidateLabel = decision.label;
+    LogWarn("==================== 候选版本 %s，仅限测试目录 ====================", decision.label.c_str());
+    LogWarn("候选版本：exe SHA1 %s，记录 %s；布局核对按已知版本处理（不因「未知版本上不能核对」停用），没有静态依据的项写结构化核对记录"
+            "（%s）", c.exeSha1.c_str(), decision.record.c_str(), cand::kTag);
+    LogWarn("候选版本：exe %s（实际路径 %s），清单哈希 %s", ToUtf8(in.exePath).c_str(), ToUtf8(in.finalExePath).c_str(), DD_MANIFEST_SHA256);
+    cand::Configure(cand::Identity{ c.runId, c.exeSha1, DD_MANIFEST_SHA256, decision.label }, &CandidateSink, &CandidateScene);
 }
 
 bool InstallFrameHook()
@@ -2223,6 +2341,7 @@ int CoreBoot(const dd::common::CoreBootInfo* info)
     }
 
     LogInfo("DDCore %s 启动，运行标识 %s，主线程 %lu，游戏根目录 %s", kCoreVersion, c.runId.c_str(), c.mainThread, c.utf8GameRoot.c_str());
+    CandidateBoot();
 
     DiscoveryResult found = DiscoverPlugins(c.gameRoot);
     for (const auto& note : found.notes) {
@@ -2233,9 +2352,11 @@ int CoreBoot(const dd::common::CoreBootInfo* info)
         return dd::common::kCoreBootDormant;
     }
 
-    wchar_t exePath[MAX_PATH] = {};
-    GetModuleFileNameW(c.exe, exePath, MAX_PATH);
-    c.exeSha1 = FileSha1(exePath);
+    if (c.exeSha1.empty()) {  // 设了候选开关时 CandidateBoot 已经算过
+        wchar_t exePath[MAX_PATH] = {};
+        GetModuleFileNameW(c.exe, exePath, MAX_PATH);
+        c.exeSha1 = FileSha1(exePath);
+    }
 
     game::ResolveReport report;
     if (!game::Resolve(c.exe, c.addr, report)) {
@@ -2258,21 +2379,27 @@ int CoreBoot(const dd::common::CoreBootInfo* info)
     const char* label = game::BuildLabel(c.exeSha1);
     if (label) {
         c.buildLabel = label;
+    } else if (c.candidate) {
+        c.buildLabel = "unknown";
+        LogWarn("未知的 Darkest.exe 版本（SHA1 %s），按候选版本 %s 运行（见日志开头）", c.exeSha1.c_str(), c.candidateLabel.c_str());
     } else {
         c.buildLabel = "unknown";
         LogWarn("未知的 Darkest.exe 版本（SHA1 %s），特征码全部命中；按 ADR 0036 停用依赖不能运行时核对的布局项的写能力", c.exeSha1.c_str());
     }
     LogInfo("Darkest.exe %s，SHA1 %s，svn_revision=%s", c.buildLabel.c_str(), c.exeSha1.c_str(), c.svnRevision.c_str());
 
-    // 测试用：环境变量 DD_LAYOUT_ASSUME_UNKNOWN=1 时布局核对按未知版本处理（只会更严，用来在已知版本上验证未知版本的停用路径）
+    // 测试用：环境变量 DD_LAYOUT_ASSUME_UNKNOWN=1 时布局核对按未知版本处理（只会更严，用来在已知版本上验证未知版本的停用路径）。
+    // 候选版本（CandidateBoot 判定生效）按已知版本处理（ADR 0036「候选版本」），ASSUME_UNKNOWN 加候选开关就是在已知版本上模拟候选运行
     bool knownForLayout = label != nullptr;
-    {
-        wchar_t flag[8] = {};
-        if (knownForLayout && GetEnvironmentVariableW(L"DD_LAYOUT_ASSUME_UNKNOWN", flag, 8) == 1 && flag[0] == L'1') {
-            knownForLayout = false;
-            LogWarn("环境变量 DD_LAYOUT_ASSUME_UNKNOWN=1：布局核对按未知版本处理（只用于测试）");
-        }
+    if (knownForLayout && EnvFlagSet(L"DD_LAYOUT_ASSUME_UNKNOWN")) {
+        knownForLayout = false;
+        LogWarn("环境变量 DD_LAYOUT_ASSUME_UNKNOWN=1：布局核对按未知版本处理（只用于测试）");
     }
+    if (c.candidate) {
+        knownForLayout = true;
+        LogWarn("候选版本 %s：布局核对按已知版本处理（候选模式）", c.candidateLabel.c_str());
+    }
+    c.layoutMode = c.candidate ? "candidate" : (knownForLayout ? "known" : "unknown");
     if (!ApplyLayoutCheck(report, knownForLayout)) {
         LogError("DDCore 已整体停用（exe SHA1 %s），下列新协议插件不会加载：", c.exeSha1.c_str());
         for (const auto& candidate : found.candidates) {
@@ -2355,6 +2482,10 @@ void CoreAppSystemsCreated()
         return;
     }
     LogInfo("阶段 AppReady，线程 %lu", GetCurrentThreadId());
+    // 候选版本的核对记录（U1 修复 FE）：加载器的 detour 按 1 个参数转发 CreateAppSystems，原函数返回后到了这里（主线程）
+    cand::Record("ProtoCreateAppSystems", "early_hook_returns",
+        GetCurrentThreadId() == c.mainThread ? "CreateAppSystems 经加载器的 detour 返回，AppReady 在主线程" : "AppReady 不在主线程",
+        GetCurrentThreadId() == c.mainThread);
     if (c.events) {
         struct Args {
             events::System* system;

@@ -1,8 +1,11 @@
 #include "actors.h"
 
+#include "../candidate.h"
+
 #include <windows.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace ddc::game {
@@ -285,6 +288,12 @@ bool ActorReadInfo(const ActorEnv& env, const DDActorRef& ref, DDActorInfo* out)
         std::isfinite(maxHp)) {
         info.max_hp = maxHp;
         info.has_max_hp = true;
+        // 候选版本的核对记录（U1 修复 FE）：按 3 个参数调用 ActorMaxStat，返回的最大生命是正的有限值、不小于当前生命
+        if (cand::Active()) {
+            char text[120];
+            std::snprintf(text, sizeof(text), "最大生命 %g，当前生命 %g", static_cast<double>(maxHp), static_cast<double>(info.hp));
+            cand::Record("ProtoActorMaxStat", "max_hp_plausible", text, maxHp > 0.0f && maxHp < 10000.0f && info.hp <= maxHp + 0.5f);
+        }
     }
     std::uintptr_t actorClass = 0;
     char id[kClassIdCapacity] = {};

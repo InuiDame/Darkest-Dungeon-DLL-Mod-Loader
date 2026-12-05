@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 
+#include "../common/dll_config.h"
 #include "../common/pe_exports.h"
 
 #pragma comment(lib, "shlwapi.lib")
@@ -164,49 +165,15 @@ static bool IsExcludedDll(const std::wstring& fileName) {
 }
 
 // ---------- 配置文件 ----------
-static std::unordered_map<std::wstring, bool> g_dllConfig;
-static std::wstring g_configPath;
-
-static std::wstring NormalizePath(const std::wstring& path) {
-    std::wstring res = path;
-    std::transform(res.begin(), res.end(), res.begin(), ::towlower);
-    std::replace(res.begin(), res.end(), L'/', L'\\');
-    return res;
-}
+static dd::common::DllConfig g_dllConfig;
 
 static void LoadConfig(const std::wstring& path) {
-    g_configPath = path;
-    g_dllConfig.clear();
-    FILE* f = nullptr;
-    _wfopen_s(&f, path.c_str(), L"r, ccs=UTF-8");
-    if (!f) {
-        Log(L"未找到配置文件 " + path + L" ，所有 DLL 将默认加载。");
+    std::size_t count = 0;
+    if (!dd::common::LoadDllConfig(path, g_dllConfig, &count)) {
+        Log(L"未找到配置文件 " + path + L" ，所有非内置 DLL 默认不加载（需在 GUI 中启用）。");
         return;
     }
-
-    int count = 0;
-    wchar_t line[4096];
-    while (fgetws(line, 4096, f)) {
-        std::wstring s = line;
-        while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r')) s.pop_back();
-        if (s.size() < 3 || s[1] != L'|') continue;
-
-        std::wstring rawPath = s.substr(2);
-        g_dllConfig[NormalizePath(rawPath)] = (s[0] == L'1');
-        count++;
-    }
-    fclose(f);
     Log(L"成功加载配置文件，读取到 " + std::to_wstring(count) + L" 条规则。");
-}
-
-static bool ShouldLoadDll(const std::wstring& fullPath, bool& isNew) {
-    auto it = g_dllConfig.find(NormalizePath(fullPath));
-    if (it != g_dllConfig.end()) {
-        isNew = false;
-        return it->second;
-    }
-    isNew = true;
-    return true;
 }
 
 // ===================== 扫描加载（修改）=====================
@@ -251,13 +218,11 @@ static void ScanAndLoadDLLs(const std::wstring& directory,
                     continue;
                 }
 
-                bool isNew = false;
-                if (!ShouldLoadDll(fullPath, isNew)) {
-                    Log(L"跳过（配置已禁用）-> " + fullPath);
+                bool listed = false;
+                if (!dd::common::DllConfigEnabled(g_dllConfig, fullPath, listed)) {
+                    Log(listed ? L"跳过（配置已禁用）-> " + fullPath
+                               : L"跳过（未在 GUI 中启用）-> " + fullPath);
                     continue;
-                }
-                if (isNew) {
-                    Log(L"新 DLL（默认启用，未在 cfg 中）-> " + fullPath);
                 }
             }
 
@@ -396,6 +361,7 @@ static DWORD WINAPI ModLoaderThread(LPVOID lpParam) {
 }
 
 #include "early_hook.h"
+#include "version_ui.h"
 
 // ===================== DllMain（修改改名调用）=====================
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
@@ -406,12 +372,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         LogInit(GetDataDir(gameRoot, L"log") + L"\\DDModLoader.log");
         LoadConfig(GetDataDir(gameRoot, L"cfg") + L"\\DDModLoader.cfg");
         Log(L"========== DDModLoader 启动 ==========");
+        Log(L"加载器版本 " + std::wstring(DD_LOADER_VERSION,
+            DD_LOADER_VERSION + std::char_traits<char>::length(DD_LOADER_VERSION)));
 
         // DllMain 持有加载器锁，这里只做内存补丁，加载 DDCore 等主线程进入 CreateAppSystems 时再做
         if (dd_early::InstallGuarded(gameRoot, binDir)) {
             Log(L"[DDCore] 早期 hook 已安装（CreateAppSystems）");
         } else if (!dd_early::g_installed) {
             Log(L"[DDCore] 早期 hook 未安装，DDCore 不会启动，旧式 DLL 不受影响");
+        }
+
+        if (dd_version::InstallGuarded()) {
+            Log(L"[版本] 加载器版本号 hook 已安装");
+        } else {
+            Log(L"[版本] 加载器版本号 hook 未安装，游戏版本显示不受影响");
         }
 
         HANDLE hThread = CreateThread(nullptr, 0, ModLoaderThread, hModule, 0, nullptr);

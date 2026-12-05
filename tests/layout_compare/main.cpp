@@ -6,7 +6,8 @@
 //   --sig-fail  把这些特征码当作失效（Python 只因 HOOK 偷取范围、DD_ENTRY 之类的静态检查判它失效时，cpp_compare.py
 //               用它让两边的依据求值有同样的输入，见 layout_check.h 开头）
 //   --repeat    每条依据重复求值 N 次，耗时取平均（开销表用），默认 1
-// 另外按「已知版本」和「未知版本」各生成一次停用开关，写进 JSON 的 gate（ADR 0036 的策略在两种情况下停用什么）。
+// 另外按「已知版本」和「未知版本」各生成一次停用开关，写进 JSON 的 gate（ADR 0036 的策略在两种情况下停用什么），
+// 组级结论（DD_GROUP 的组规则，U1 修复 FD）写进 groups。
 
 #include "../../core/src/game/layout_check.h"
 
@@ -199,6 +200,8 @@ int wmain(int argc, wchar_t** argv)
         }
         sigs[static_cast<std::size_t>(index)].ok = false;
         sigs[static_cast<std::size_t>(index)].problem = "Python 的静态检查不通过（--sig-fail）";
+        // 组规则只算运行时也做的检查（verify.group_verdicts），这里置为失效的不算组里不成立的成员（U1 修复 FD）
+        sigs[static_cast<std::size_t>(index)].external = true;
     }
     check::CheckReport report = check::RunCheck(view, scanner, sigs, &table);
     report.tableMicros = ms(tableBegin, tableEnd) * 1000.0;
@@ -261,7 +264,36 @@ int wmain(int argc, wchar_t** argv)
     for (std::size_t i = 0; i < report.misbound.size(); ++i) {
         o << (i ? ", " : "") << Str(report.misbound[i]);
     }
-    o << "],\n \"gate\": {\"known\": " << GateJson(known, knownLog) << ",\n  \"unknown\": " << GateJson(unknown, unknownLog) << "}\n}\n";
+    // 组级结论（U1 修复 FD，审核 B 的阻断 2）：格式同 verify --json 的 groups（{组: {status, triggers}}），另带 members
+    // （cpp_compare.py 用它核对不成立的组里每个成员的依赖表都停了）
+    o << "],\n \"groups\": {";
+    const auto& groups = check::Groups();
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        const auto& result = report.groups[g];
+        o << (g ? ",\n  " : "\n  ") << Str(groups[g].id) << ": {\"status\": " << Str(result.ok ? "ok" : "fail") << ", \"triggers\": [";
+        for (std::size_t k = 0; k < result.triggers.size(); ++k) {
+            o << (k ? ", " : "") << Str(std::string(result.triggers[k]));
+        }
+        o << "], \"members\": [";
+        for (std::size_t k = 0; k < groups[g].members.size(); ++k) {
+            o << (k ? ", " : "") << Str(std::string(groups[g].members[k]));
+        }
+        o << "]}";
+    }
+    // 被扣下的特征码（U1 修复 FE，审核 C 应修 3 的 K4）：自己成立、但同一性依据不成立或所在的组不成立，game::Resolve 不给地址。
+    // 和 Resolve 用同一个函数（check::UsableSignatures），cpp_compare.py 按 verify 的组级结论和同一性结论算出应当扣下的集合来比
+    o << "\n },\n \"withheld\": {";  // 接在 groups 后面
+    {
+        const auto uses = check::UsableSignatures(report, sigs);
+        bool first = true;
+        for (std::size_t i = 0; i < defs.size() && i < uses.size(); ++i) {
+            if (uses[i].withheld) {
+                o << (first ? "" : ", ") << Str(defs[i].id) << ": " << Str(uses[i].problem);
+                first = false;
+            }
+        }
+    }
+    o << "},\n \"gate\": {\"known\": " << GateJson(known, knownLog) << ",\n  \"unknown\": " << GateJson(unknown, unknownLog) << "}\n}\n";
 
     if (jsonPath.empty()) {
         std::fwrite(o.str().data(), 1, o.str().size(), stdout);
@@ -277,7 +309,11 @@ int wmain(int argc, wchar_t** argv)
     for (const auto& r : report.evidence) {
         (r.status == check::EvStatus::Ok ? ok : (r.status == check::EvStatus::Fail ? fail : blocked)) += 1;
     }
-    std::fprintf(stderr, "特征码 %zu 条（扫描 %.1f ms），依据 %zu 条：成立 %zu、不成立 %zu、没法求值 %zu（求值 %.1f ms，函数表 %.1f ms）\n",
-        defs.size(), ms(t0, t1), evidence.size(), ok, fail, blocked, report.micros / 1000.0, report.tableMicros / 1000.0);
+    const std::size_t groupsFailed = static_cast<std::size_t>(
+        std::count_if(report.groups.begin(), report.groups.end(), [](const check::GroupResult& g) { return !g.ok; }));
+    std::fprintf(stderr, "特征码 %zu 条（扫描 %.1f ms），依据 %zu 条：成立 %zu、不成立 %zu、没法求值 %zu（求值 %.1f ms，函数表 %.1f ms）；"
+        "组 %zu 个，不成立 %zu\n",
+        defs.size(), ms(t0, t1), evidence.size(), ok, fail, blocked, report.micros / 1000.0, report.tableMicros / 1000.0,
+        report.groups.size(), groupsFailed);
     return 0;
 }

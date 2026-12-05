@@ -276,6 +276,10 @@ typedef struct DDGameInfoService {
     const char*(DD_CALL* plugin_path)(DDPluginHandle plugin); /* 插件 DLL 的完整路径 */
     void*(DD_CALL* image_base)(void);         /* Darkest.exe 的加载基址 */
     uint64_t(DD_CALL* image_size)(void);      /* 映像大小 */
+    /* 以下三项 U1 修复 FE 加（header.size 覆盖到它们时才有）：候选版本的结构化核对记录（LAYOUT-RECORD）用它们绑定这次运行 */
+    const char*(DD_CALL* run_id)(void);          /* 运行标识，和 DDCore.log 开头的「运行标识」相同 */
+    const char*(DD_CALL* manifest_sha256)(void); /* 构建 DDCore 时布局清单（signatures.inc + layout.inc）的内容哈希 */
+    const char*(DD_CALL* layout_mode)(void);     /* 布局核对按哪种版本处理："known"、"candidate"（候选版本，只在测试目录）、"unknown" */
 } DDGameInfoService;
 
 /* ------------------------------------------------------------------ events */

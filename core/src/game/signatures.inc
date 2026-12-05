@@ -39,6 +39,9 @@
 #ifndef DD_DEPS
 #define DD_DEPS(id, deps)
 #endif
+#ifndef DD_CANDIDATE_BUILD
+#define DD_CANDIDATE_BUILD(sha, label)
+#endif
 
 // Darkest::CreateAppSystems，早期 hook，由加载器安装。入口 mov [rsp+8],rcx 共 5 字节
 DD_SIG(CreateAppSystems, HOOK, LOADER, 5, 0, "48 89 4C 24 08 53 55 56 57 41 56 48 83 EC 60 4C 8D 0D")
@@ -278,3 +281,10 @@ DD_DEPS(ActorStressInternal, "check")
 // 依赖它们的写能力停用），已经不是 ADR 0006 的「特征码全部命中就只警告」
 DD_KNOWN_BUILD("9db2d73b89aa034e2055df65a139403e18df641f", "steam")
 DD_KNOWN_BUILD("3f133c26312bb667f11105ddf41f92275398a8d3", "nosteam")
+
+// 候选版本（U1 修复 FE，ADR 0036「候选版本」）：DD_CANDIDATE_BUILD("<exe 的 SHA1，40 位小写十六进制>", "<accept 时用的版本名>")。
+// repair --apply 写进来（放在最后一个 DD_KNOWN_BUILD 之后，每个 SHA1 至多一行），accept 把这一行换成同参数的 DD_KNOWN_BUILD
+// （版本名就是 --label；带 --replace 时照旧去掉同名的旧 DD_KNOWN_BUILD）。已发布的清单里不应有这一行。
+// 运行时只在三个条件同时满足时用它（core.cpp 的 CandidateBoot、game::DecideCandidate）：环境变量 DD_LAYOUT_CANDIDATE 等于正在运行的
+// exe 的 SHA1；exe 在测试目录里（steamapps\common\DarkestDungeon_<名字>\_windows[nosteam]\win64\Darkest.exe，实际路径也一样）；
+// 这里有这个 SHA1 的一行。满足时布局核对按已知版本处理（不因「未知版本上不能核对」停用），同时写结构化的核对记录

@@ -99,13 +99,25 @@ def text_hits(image, text):
     return image.scan_text(regex)
 
 
-def _grow(insns, lead, need_bytes, min_insns, min_fixed, accept, wild_at=None, image=None):
-    """从 insns[0] 起逐条加指令，满足下限且 accept(模式) 为真时返回 (模式, 字节数)；wild_at=(指令下标, 偏移, 长度)。"""
+def _same_disp(ins, value):
+    """ins 的（非 rip 相对）位移等于 value 时返回 (偏移, 长度)，否则 None。"""
+    if value is None or not ins.disp_size or align.is_rip(ins):
+        return None
+    if (ins.disp & ((1 << (8 * ins.disp_size)) - 1)) != (value & ((1 << (8 * ins.disp_size)) - 1)):
+        return None
+    return ins.disp_offset, ins.disp_size
+
+
+def _grow(insns, lead, need_bytes, min_insns, min_fixed, accept, wild_at=None, image=None, same=None):
+    """从 insns[0] 起逐条加指令，满足下限且 accept(模式) 为真时返回 (模式, 字节数)；wild_at=(指令下标, 偏移, 长度)。
+    same：要读的位移的值。别的指令里同一个位移（例如逐字段复制里 store 的目的偏移，和 load 读的是同一个字段）也写成 ??，
+    和手写依据的约定一致（U1 修复 FC，审核 B 备注 10：原来写成字面量，这个字段以后再挪时那条 store 也对不上）。"""
     values = []
     for n, ins in enumerate(insns):
         if n and ins.address != insns[n - 1].address + insns[n - 1].size:
             break
-        values += masked(ins, (wild_at[1], wild_at[2]) if wild_at and wild_at[0] == n else None, image)
+        wild = (wild_at[1], wild_at[2]) if wild_at and wild_at[0] == n else (_same_disp(ins, same) if same is not None else None)
+        values += masked(ins, wild, image)
         for k in range(min(lead, len(values))):
             values[k] = None
         if len(values) < need_bytes:
@@ -271,10 +283,18 @@ def gen_evidence(image, cs, ev, origin, ranges, ins, kind, manifest_view, sig_re
     read = read_for(ev.read, span[1] if span else 0)
     if read is None:
         return None, f"字段宽度 {span[1] if span else 0} 和读取方式 {ev.read} 对不上"
+    same = ins.disp if kind == "disp" and not align.is_rip(ins) else None
 
     def count(text):
         regex, _ = compile_pattern(text)
         return sum(len(image.scan(regex, b, e)) for b, e in ranges)
+
+    def anchored(text, at, start):
+        # U1 修复 FC（审核 B 的阻断 3）：生成的模式也要过清单检查和 verify 的锚定规则（align.tail_anchor 看模式本身，
+        # align.code_tail_anchor 看 start 处的实际代码），不够就继续往后加指令
+        if read == "NONE":
+            return True
+        return align.tail_anchor(text, at, cs) is None and align.code_tail_anchor(image, cs, text, at, start) is None
 
     min_insns, min_fixed = (MIN_INSNS, MIN_FIXED) if ev.where == "TEXT" else (EV_MIN_INSNS, EV_MIN_FIXED)
     orig = _original_span(ev, cs, kind)
@@ -290,9 +310,10 @@ def gen_evidence(image, cs, ev, origin, ranges, ins, kind, manifest_view, sig_re
                 start = sub[0].address
                 wild = (k, span[0], span[1]) if span else None
                 need = ins.address - start + (span[0] + span[1] if span else ins.size)
-                text = _grow(sub, 0, need, max(n, min_insns), min_fixed, lambda t: count(t) == 1, wild, image=image)
+                at = (ins.address - start + span[0]) if span else 0
+                text = _grow(sub, 0, need, max(n, min_insns), min_fixed, lambda t: count(t) == 1 and anchored(t, at, start), wild,
+                             image=image, same=same)
                 if text is not None:
-                    at = (ins.address - start + span[0]) if span else 0
                     new_ev = dataclasses.replace(ev, pattern=text, at=at, read=read)
                     result = evidence_mod.evaluate(image, manifest_view, sig_results, new_ev)
                     if result.status == "ok":
@@ -315,12 +336,13 @@ def gen_evidence(image, cs, ev, origin, ranges, ins, kind, manifest_view, sig_re
         wild = (idx, span[0], span[1]) if span else None
         need = ins.address - start + (span[0] + span[1] if span else ins.size)
         min_insns, min_fixed = (MIN_INSNS, MIN_FIXED) if ev.where == "TEXT" else (EV_MIN_INSNS, EV_MIN_FIXED)
+        at0 = (ins.address - start + span[0]) if span else 0
         if ev.where == "ENTRY":
-            accept = lambda t: True  # noqa: E731 - ENTRY 只在起点处匹配
+            accept = lambda t: anchored(t, at0, start)  # noqa: E731 - ENTRY 只在起点处匹配
             min_insns = min(min_insns, idx + 1)
         else:
-            accept = lambda t: count(t) == 1  # noqa: E731
-        text = _grow(insns, 0, need, min_insns, min_fixed, accept, wild, image=image)
+            accept = lambda t: count(t) == 1 and anchored(t, at0, start)  # noqa: E731
+        text = _grow(insns, 0, need, min_insns, min_fixed, accept, wild, image=image, same=same)
         if text is not None:
             begin = start
             break
@@ -338,7 +360,9 @@ def gen_evidence(image, cs, ev, origin, ranges, ins, kind, manifest_view, sig_re
                     wild = (back, span[0], span[1]) if span else None
                     need = ins.address - start + (span[0] + span[1] if span else ins.size)
                     min_insns, min_fixed = (MIN_INSNS, MIN_FIXED) if ev.where == "TEXT" else (EV_MIN_INSNS, EV_MIN_FIXED)
-                    text = _grow(sub, 0, need, min_insns, min_fixed, lambda t: count(t) == 1, wild, image=image)
+                    at1 = (ins.address - start + span[0]) if span else 0
+                    text = _grow(sub, 0, need, min_insns, min_fixed, lambda t: count(t) == 1 and anchored(t, at1, start), wild,
+                                 image=image, same=same)
                     if text:
                         begin = start
                         break

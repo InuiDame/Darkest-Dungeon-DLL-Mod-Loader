@@ -21,6 +21,12 @@
   sigs[id].hit_reps  （U1 修复 FB，GLOBAL_ANY）命中所在函数的代表：按命中位置排序，和已有代表的指纹相似度都低于阈值的
              函数才加进来（Steam 版 EventTypeCount 69 个命中 3 个代表，EventClassNames、QueryClassNames 各 1 个）。verify 要求
              每个命中所在的函数都像其中一个代表（审核 A 的 S6）
+  vtables    （U1 修复 FC，审核 B 的阻断 1）依据当虚表用的特征码（VSLOT、VSLOT_VALUE 的起点）每一槽的函数：rva、pdata（有没有
+             异常目录表项）、n（指令条数）、head（开头最多 VT_HEAD 条规范化指令，打包同 tokens）；没有表项的叶函数另存 bytes
+             （机器码，rip 相对位移、分支 rel、像地址的值写成 ??）。位置核对用它核对槽里的函数，并确认整张虚表有没有平移
+             （见 position.py）；没有这个键的旧基线按「确认不了」处理
+  evidence 里的 pattern、at、read（U1 修复 FC，审核 B 的应修 5）：生成基线时依据的模式，verify 拿它和现在的清单比，RUNTIME 项
+             的依据被修复工具重新生成过也算同组有变化
   指纹里的 refs（format 2）：每条指令引用的字符串、导入函数、直接调用的目标、全局，见 fingerprint.insn_refs。
              存成一个空格分隔的字符串，每项「指令下标 + 种类 + 值」：s / i 的值是在同一指纹 strings / imports 里的下标
              （十进制），c / g / f 的值是 RVA（十六进制），例如 "12s3 15c4A1200 20g2A6D4BB 31i0"；load 时还原成列表。
@@ -31,12 +37,53 @@ import re
 from pathlib import Path
 
 from . import evidence as evidence_mod
-from .fingerprint import SIMILARITY_THRESHOLD, CallIndex, Imports, decode_function, engine, fingerprint, fp_similarity, insn_refs
+from . import regen
+from .fingerprint import SIMILARITY_THRESHOLD, CallIndex, Imports, decode_function, engine, fingerprint, fp_similarity, insn_refs, token
 from .manifest import TOOLS
 
 BASELINE_DIR = TOOLS / "baseline"
 FORMAT = 2
 READABLE_FORMATS = (1, 2)
+VT_HEAD = 96          # 虚表槽里有表项的函数存开头这么多条规范化指令（槽位核对只要分得清相邻的函数，不存整个指纹）
+VT_MAX_SLOTS = 512
+
+
+def vtable_sigs(manifest):
+    """依据当虚表用的特征码：VSLOT、VSLOT_VALUE 依据的起点。"""
+    return sorted({ev.sig for ev in manifest.evidence if ev.origin in ("VSLOT", "VSLOT_VALUE")})
+
+
+def read_vtable(image, table):
+    """虚表的槽：从 table 起连续指向 .text 的 8 字节指针（和 mutants._vtable_slots 同一个规则），返回 RVA 列表。"""
+    out = []
+    while len(out) < VT_MAX_SLOTS and 0 <= table + len(out) * 8 <= image.size - 8:
+        rva = image.u64(table + len(out) * 8) - image.base
+        if not image.in_text(rva):
+            break
+        out.append(rva)
+    return out
+
+
+def slot_entry(image, rva, cs):
+    """虚表一槽的函数：pdata、指令条数、开头的规范化指令，叶函数另有掩掉 rip 位移和分支 rel 的机器码。"""
+    _chunks, insns, pdata = decode_function(image, rva, cs)
+    entry = {"rva": rva, "pdata": pdata, "n": len(insns), "head": [token(i) for i in insns[:VT_HEAD]]}
+    if not pdata:
+        values = []
+        for ins in insns:
+            values += regen.masked(ins, image=image)
+        entry["bytes"] = regen.to_text(values)
+    return entry
+
+
+def vtable_snapshot(image, manifest, sig_results, cs):
+    out = {}
+    for sid in vtable_sigs(manifest):
+        res = sig_results.get(sid)
+        if res is None or res.status != "ok":
+            continue
+        out[sid] = {"table": res.resolved, "slots": [slot_entry(image, rva, cs) for rva in read_vtable(image, res.resolved)]}
+    return out
 
 
 def sig_functions(image, sig, res, cs, imports):
@@ -170,6 +217,7 @@ def generate(image, manifest, sig_results, label):
     for sid, sig in manifest.sigs.items():
         if sig.kind == "GLOBAL_ANY" and sig_results[sid].status == "ok":
             reps_by_sig[sid] = hit_representatives(image, sig_results[sid], cs, imports)
+    vtables = vtable_snapshot(image, manifest, sig_results, cs)
     vocab = set()
     every = [f for pair in functions.values() for f in pair] + list(extra.values())
     every += [f for reps in reps_by_sig.values() for f in reps]
@@ -177,6 +225,9 @@ def generate(image, manifest, sig_results, label):
         while fp:
             vocab.update(fp["tokens"])
             fp = fp.get("thunk")
+    for table in vtables.values():
+        for slot in table["slots"]:
+            vocab.update(slot["head"])
     vocab = sorted(vocab)
     index = {t: i for i, t in enumerate(vocab)}
 
@@ -219,7 +270,8 @@ def generate(image, manifest, sig_results, label):
     for ev in manifest.evidence:
         result = evidence_mod.evaluate(image, manifest, sig_results, ev)
         record = {"item": ev.item, "index": ev.index, "status": result.status, "origin": result.origin, "hit": result.hit,
-                  "captured": result.captured, "function": None, "offset": None, "insn_index": None}
+                  "captured": result.captured, "function": None, "offset": None, "insn_index": None,
+                  "pattern": ev.pattern, "at": ev.at, "read": ev.read}
         if result.hit is not None:
             func = image.enclosing_function(result.hit)
             record["function"] = func
@@ -240,6 +292,9 @@ def generate(image, manifest, sig_results, label):
         "evidence": evidence,
         "functions": [pack(extra[rva]) for rva in sorted(extra)],
         "items": item_snapshot(manifest),
+        "vtables": {sid: {"table": t["table"],
+                          "slots": [dict(slot, head=" ".join(str(index[x]) for x in slot["head"])) for slot in t["slots"]]}
+                    for sid, t in vtables.items()},
     }
 
 
@@ -275,6 +330,9 @@ def load(path):
         if entry.get("hit_reps"):
             entry["hit_reps"] = [unpack(fp, vocab) for fp in entry["hit_reps"]]
     data["functions"] = [unpack(fp, vocab) for fp in data.get("functions", [])]
+    for table in (data.get("vtables") or {}).values():
+        for slot in table["slots"]:
+            slot["head"] = [vocab[int(i)] for i in slot["head"].split()] if slot["head"] else []
     data["path"] = str(path)
     return data
 

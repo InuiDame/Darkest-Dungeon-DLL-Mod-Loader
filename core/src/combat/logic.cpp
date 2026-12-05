@@ -989,4 +989,12 @@ const std::string* OwnerTable::NameOf(std::uint32_t hash) const
     return it == map_.end() ? nullptr : &it->second.second;
 }
 
+std::size_t WrittenExtent(const std::uint8_t* buffer, std::size_t size, std::uint8_t fill)
+{
+    while (size > 0 && buffer[size - 1] == fill) {
+        --size;
+    }
+    return size;
+}
+
 }  // namespace ddc::combat

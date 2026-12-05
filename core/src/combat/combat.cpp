@@ -1,10 +1,13 @@
 #include "combat.h"
 
+#include "../candidate.h"
 #include "../game/layout.h"
 
 #include <intrin.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -110,9 +113,24 @@ std::uintptr_t MapFind(std::uintptr_t map, std::uint32_t key)
 
 // ---- 调用游戏函数（SEH，只用 POD） ----
 
+// 临时的 Buff::Instance：游戏的复制构造写进来，后面留 kInstSlack 字节的余量和哨兵（U1 修复 FE，审核 C 阻断 2 的排查：大小项 BuffInstanceSize
+// 的依据绑在 memset、new 和元素步长上，不是推出来的，余量只是兜底）。余量不是游戏布局
+constexpr std::size_t kInstSlack = 0x40;
+constexpr std::uint8_t kInstSentinelByte = 0x5A;
 struct alignas(16) InstBuf {
     std::uint8_t b[kBuffInstanceSize];
+    std::uint8_t slack[kInstSlack];
 };
+
+bool InstSlackIntact(const InstBuf& buf)
+{
+    for (const std::uint8_t byte : buf.slack) {
+        if (byte != kInstSentinelByte) {
+            return false;
+        }
+    }
+    return true;
+}
 
 using CopyFn = void* (*)(void*, const void*);
 using VecDtorFn = void (*)(void*);
@@ -136,10 +154,11 @@ static_assert(kInstScalarSize == sizeof(std::int32_t) && kInstScalarSize == size
 static_assert(kBuffGuidSize == sizeof(std::uint32_t) && kEffectScalarSize == sizeof(std::int32_t) && kEffectFlagSize == 1);
 static_assert(kSkillScalarSize == sizeof(std::int32_t) && kStdVectorFirst == 0 && kStdVectorLast == sizeof(void*));
 
-bool G_InstCopy(void* fn, InstBuf* buf, std::uintptr_t def)
+bool G_InstCopy(void* fn, InstBuf* buf, std::uintptr_t def, void** returned)
 {
+    std::memset(buf->slack, kInstSentinelByte, sizeof(buf->slack));
     __try {
-        reinterpret_cast<CopyFn>(fn)(buf->b, reinterpret_cast<const void*>(def));
+        *returned = reinterpret_cast<CopyFn>(fn)(buf->b, reinterpret_cast<const void*>(def));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -189,6 +208,19 @@ bool G_LibraryIndex(void* fn, std::uintptr_t map, std::uint32_t key, std::uintpt
     }
 }
 
+// ApplyEffect 的结果对象（U1 修复 FE，审核 C 的阻断 2）：大小项 EffectApplyResultSize 退回 NONE（推出来的值，结尾加一个不清零的成员时
+// 依据照样成立）。调用时用 kEffectApplyResultBuffer 字节的缓冲：前面填 kApplyFill，最后 kApplySentinelSize 字节放哨兵。游戏把结果对象
+// 构造在缓冲开头（ApplyEffect 先把整个对象清零，再写计数和 vector），调用后从后往前第一个不是填充值的字节就是游戏写到的最高位置
+// （WrittenExtent，填充检查）；哨兵被改写说明写到了缓冲末尾（越界检查）。只要真实的大小不超过缓冲，大小算错也不会写越界。
+// 没有按原来的「清零缓冲」做：清零看不出游戏写到了哪里（ApplyEffect 写的大多是 0），结果对象由被调函数构造，不读缓冲原来的内容
+constexpr std::size_t kEffectApplyResultBuffer = 0x100;  // 不是游戏布局：DDCore 自己留的余量
+constexpr std::size_t kApplySentinelSize = 16;
+constexpr std::uint8_t kApplyFill = 0xA5;
+constexpr std::uint8_t kApplySentinel[kApplySentinelSize] = { 0xDD, 0xC0, 0x5E, 0x17, 0x1E, 0x55, 0xA1, 0x7E, 0xDD, 0xC0, 0x5E, 0x17,
+    0x1E, 0x55, 0xA1, 0x7E };
+static_assert(kEffectApplyResultSize + kApplySentinelSize <= kEffectApplyResultBuffer, "结果对象的缓冲放不下清单里的大小");
+static_assert(kEffectApplyResultGuids + kStdVectorSize <= kEffectApplyResultSize, "Guids 的 vector 超出结果对象");
+
 struct ApplyArgs {
     void* applyFn;
     void* prngFloatFn;
@@ -198,19 +230,32 @@ struct ApplyArgs {
     std::uintptr_t target;
     std::uintptr_t effect;
     std::uint32_t guids;  // 输出：本次加上的 buff 条数
+    // 输出（U1 修复 FE）：填充和哨兵检查、原型的合理性（候选版本的核对记录用）
+    std::size_t extent;           // 游戏写到的最高字节 + 1
+    bool sentinelOk;
+    bool returnedOut;             // ApplyEffect 的返回值是传入的结果缓冲（原型说返回 out）
+    float roll;                   // PrngFloat 的返回值
+    std::uintptr_t vecBefore[3];  // Guids 的 vector 释放前、后
+    std::uintptr_t vecAfter[3];
 };
 
 bool G_ApplyEffect(ApplyArgs* a)
 {
-    alignas(16) std::uint8_t res[kEffectApplyResultSize] = {};
+    alignas(16) std::uint8_t res[kEffectApplyResultBuffer];
+    std::memset(res, kApplyFill, sizeof(res) - kApplySentinelSize);
+    std::memcpy(res + sizeof(res) - kApplySentinelSize, kApplySentinel, kApplySentinelSize);
     __try {
-        const float roll = reinterpret_cast<PrngFloatFn>(a->prngFloatFn)(a->prng);
-        reinterpret_cast<ApplyEffectFn>(a->applyFn)(res, a->prng, reinterpret_cast<void*>(a->performer),
-            reinterpret_cast<void*>(a->target), reinterpret_cast<const void*>(a->effect), roll, false, 1.0f, 0, 0, false, false);
-        std::uintptr_t vec[2] = {};
-        std::memcpy(vec, res + kEffectApplyResultGuids, sizeof(vec));
+        a->roll = reinterpret_cast<PrngFloatFn>(a->prngFloatFn)(a->prng);
+        void* const returned = reinterpret_cast<ApplyEffectFn>(a->applyFn)(res, a->prng, reinterpret_cast<void*>(a->performer),
+            reinterpret_cast<void*>(a->target), reinterpret_cast<const void*>(a->effect), a->roll, false, 1.0f, 0, 0, false, false);
+        a->returnedOut = returned == static_cast<void*>(res);
+        a->extent = WrittenExtent(res, sizeof(res) - kApplySentinelSize, kApplyFill);
+        a->sentinelOk = std::memcmp(res + sizeof(res) - kApplySentinelSize, kApplySentinel, kApplySentinelSize) == 0;
+        std::memcpy(a->vecBefore, res + kEffectApplyResultGuids, sizeof(a->vecBefore));
+        const std::uintptr_t* vec = a->vecBefore;
         a->guids = (vec[0] && vec[1] >= vec[0]) ? static_cast<std::uint32_t>((vec[1] - vec[0]) / 4) : 0;
         reinterpret_cast<FreeVecFn>(a->freeFn)(res + kEffectApplyResultGuids);
+        std::memcpy(a->vecAfter, res + kEffectApplyResultGuids, sizeof(a->vecAfter));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -331,6 +376,18 @@ const void* __fastcall PredGet(RemovePredicate* self)
 {
     return self;
 }
+// 实现虚表之后的陷阱槽（U1 修复 FE，同 events/system.cpp 的 kImplVtableTrapSlots）：StdFuncImplVtableSlots 是推出来的，游戏调用
+// 表外的槽时落到这里，返回 0（谓词按「不匹配」处理），不跳到表外的内存
+constexpr std::size_t kPredVtableTrapSlots = 8;  // 不是游戏布局
+std::atomic<bool> g_predTrapped{ false };
+std::uintptr_t __fastcall PredTrap(void*, void*, void*, void*)
+{
+    if (!g_predTrapped.exchange(true)) {
+        OutputDebugStringA("[DDCore] 游戏调用了删除谓词的 std::function 实现虚表之外的槽（StdFuncImplVtableSlots 可能变了）\n");
+        cand::Record("StdFuncImplVtableSlots", "impl_vtable_trap_not_called", "游戏调用了删除谓词实现虚表之外的陷阱槽", false);
+    }
+    return 0;
+}
 void* const kPredVtable[] = {
     reinterpret_cast<void*>(&PredCopy),
     reinterpret_cast<void*>(&PredMove),
@@ -338,8 +395,11 @@ void* const kPredVtable[] = {
     reinterpret_cast<void*>(&PredTarget),
     reinterpret_cast<void*>(&PredDelete),
     reinterpret_cast<void*>(&PredGet),
+    reinterpret_cast<void*>(&PredTrap), reinterpret_cast<void*>(&PredTrap), reinterpret_cast<void*>(&PredTrap),
+    reinterpret_cast<void*>(&PredTrap), reinterpret_cast<void*>(&PredTrap), reinterpret_cast<void*>(&PredTrap),
+    reinterpret_cast<void*>(&PredTrap), reinterpret_cast<void*>(&PredTrap),
 };
-static_assert(std::size(kPredVtable) == kStdFuncImplVtableSlots, "std::function 实现的虚表槽数和 layout.inc 不一致");
+static_assert(std::size(kPredVtable) == kStdFuncImplVtableSlots + kPredVtableTrapSlots, "std::function 实现的虚表槽数和 layout.inc 不一致");
 static_assert(kArgs<decltype(&PredDoCall)> == kProtoStdFuncDoCall, "_Do_call 的参数个数和 layout.inc 的 ProtoStdFuncDoCall 不一致");
 
 // ---- 线程状态 ----
@@ -465,6 +525,11 @@ bool ReadEntry(std::uintptr_t entry, EntrySnap* out)
 
 struct Combat::Impl {
     CombatDeps deps;
+    // U1 修复 FE：运行中发现结果对象、Instance 或 std::function 的大小和清单不符时停用对应的写能力（只在主线程改）
+    bool applyDisabled = false;
+    std::string applyDisabledWhy;
+    bool addDisabled = false;
+    bool removeDisabled = false;
     OpQueue queue{ kQueueLimit };
     TagTable tags;
     RuleRegistry rules;
@@ -709,6 +774,9 @@ struct Combat::Impl {
 
     Outcome DoAdd(std::uint32_t owner, const AddRequest& r)
     {
+        if (addDisabled) {
+            return Fail(DD_COMBAT_E_UNAVAILABLE, "buff_add 已停用：复制 Buff::Instance 写到了清单的大小之外（BuffInstanceSize 可能变了）");
+        }
         if (!CanAddBuffs()) {
             return Fail(DD_COMBAT_E_UNAVAILABLE, "buff_add 依赖的特征码缺失（BuffLibrary、BuffInstanceCopy、析构函数或虚表）");
         }
@@ -728,8 +796,21 @@ struct Combat::Impl {
             }
         }
         InstBuf buf{};
-        if (!G_InstCopy(deps.addr->buffInstanceCopy, &buf, def)) {
+        void* copied = nullptr;
+        if (!G_InstCopy(deps.addr->buffInstanceCopy, &buf, def, &copied)) {
             return Fail(DD_COMBAT_E_GAME, "复制 buff 定义时出了异常");
+        }
+        if (!InstSlackIntact(buf)) {
+            Log(DD_LOG_ERROR, "combat：复制 Buff::Instance 写到了 " + std::to_string(kBuffInstanceSize) +
+                " 字节之外（BuffInstanceSize 可能变了），buff_add 停用");
+            cand::Record("BuffInstanceSize", "copy_within_size", "复制构造写到了余量里", false);
+            addDisabled = true;
+            return Fail(DD_COMBAT_E_UNAVAILABLE, "复制 Buff::Instance 写到了清单的大小之外，buff_add 已停用");
+        }
+        if (cand::Active()) {
+            // 复制构造按 2 个参数调用、返回 this（ProtoBuffInstanceCopy），复制出的 id 的哈希等于库里的键（GameHashMul）
+            const bool same = copied == buf.b;
+            cand::Record("ProtoBuffInstanceCopy", "copy_returns_this", same ? "返回值就是目标缓冲（this）" : "返回值不是目标缓冲", same);
         }
         const auto put = [&](std::size_t offset, std::int32_t value) { std::memcpy(buf.b + offset, &value, 4); };
         if (r.options.flags & DD_BUFF_ADD_DURATION) {
@@ -748,6 +829,7 @@ struct Combat::Impl {
         const bool refresh = !(r.options.flags & DD_BUFF_ADD_NO_REFRESH);
         std::uint32_t guid = 0;
         bool ok = false;
+        const std::uint32_t nextBefore = Rd<std::uint32_t>(actor + kActorNextGuid);
         {
             AddContext context{ actor, r.actor, owner, &r.tag };
             AddContext* outer = t_addContext;
@@ -760,6 +842,26 @@ struct Combat::Impl {
         if (!ok) {
             return Fail(DD_COMBAT_E_GAME, "调用槽位 13 添加 buff 时出了异常");
         }
+        if (cand::Active()) {
+            // 槽位 13 按 4 个参数调用（ProtoAddBuff）：返回的组 guid 等于调用前 Actor 的下一个组 guid，调用后它加一
+            const std::uint32_t nextAfter = Rd<std::uint32_t>(actor + kActorNextGuid);
+            char text[160];
+            std::snprintf(text, sizeof(text), "返回组 guid %u，调用前下一个 guid %u、调用后 %u", guid, nextBefore, nextAfter);
+            cand::Record("ProtoAddBuff", "add_returns_next_guid", text, guid == nextBefore && nextAfter == nextBefore + 1);
+            cand::Record("BuffGuidSize", "guid_counter_u32", text, guid == nextBefore && nextAfter == nextBefore + 1);
+            // 析构（ProtoVectorDtor64、ProtoEhVectorDtor）：MSVC 的 vector 释放后 first/last/end 都是空
+            if (destroyed) {
+                bool clearOk = Rd<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(buf.b) + kInstClearOnRule) == 0;
+                bool addOk = true;
+                for (std::size_t i = 0; i < kInstAdditionalCount; ++i) {
+                    addOk = addOk && Rd<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(buf.b) + kInstAdditional + i * kStdVectorSize) == 0;
+                }
+                cand::Record("ProtoVectorDtor64", "dtor_clears_vector", clearOk ? "+0x3B0 的 vector 释放后 first 为空" : "释放后 first 不为空", clearOk);
+                cand::Record("ProtoEhVectorDtor", "dtor_clears_vectors", addOk ? "25 个附加效果 vector 释放后 first 都为空" : "有 vector 释放后 first 不为空",
+                    addOk);
+                cand::Record("BuffInstanceSize", "copy_within_size", "复制构造和析构都没有写到余量里", InstSlackIntact(buf));
+            }
+        }
         if (!destroyed) {
             Log(DD_LOG_ERROR, "combat：析构临时 Buff::Instance 时出了异常（buff 已经加上，guid " + std::to_string(guid) + "）");
         }
@@ -771,6 +873,9 @@ struct Combat::Impl {
 
     Outcome DoRemove(std::uint32_t owner, const RemoveRequest& r)
     {
+        if (removeDisabled) {
+            return Fail(DD_COMBAT_E_UNAVAILABLE, "buff_remove 已停用：游戏写到了按值传入的 std::function 之外（StdFunctionSize 可能变了）");
+        }
         if (!deps.addr->heroVtable || !deps.addr->monsterVtable) {
             return Fail(DD_COMBAT_E_UNAVAILABLE, "特征码 HeroVtable/MonsterVtable 缺失");
         }
@@ -800,9 +905,17 @@ struct Combat::Impl {
         std::sort(guids.begin(), guids.end());
         pred.guids = guids.data();
         pred.guidCount = guids.size();
-        alignas(16) std::uint8_t function[kStdFunctionSize] = {};
+        // U1 修复 FE（审核 C 阻断 2 的排查）：StdFunctionSize 是推出来的（实现指针偏移 + 8）。按值传给游戏的 std::function 后面多留
+        // kStdFunctionSlack 字节的 0：游戏析构、移动它时写实现指针（置空），std::function 多了成员时写到的是余量，不会写到别的栈数据
+        constexpr std::size_t kStdFunctionSlack = 0x40;  // 不是游戏布局
+        alignas(16) std::uint8_t function[kStdFunctionSize + kStdFunctionSlack] = {};
         void* impl = &pred;
         std::memcpy(function + kStdFunctionImpl, &impl, sizeof(impl));
+        std::size_t entriesBefore = 0;
+        {
+            std::uintptr_t first = 0;
+            Table(actor, &first, &entriesBefore);
+        }
         bool removed = false;
         bool ok = false;
         {
@@ -815,6 +928,26 @@ struct Combat::Impl {
         }
         if (!ok) {
             return Fail(DD_COMBAT_E_GAME, "调用槽位 14 删除 buff 时出了异常");
+        }
+        bool slackClean = true;
+        for (std::size_t i = kStdFunctionSize; i < sizeof(function); ++i) {
+            slackClean = slackClean && function[i] == 0;
+        }
+        if (!slackClean) {
+            Log(DD_LOG_ERROR, "combat：游戏写到了按值传入的 std::function 的 " + std::to_string(kStdFunctionSize) +
+                " 字节之外（StdFunctionSize 可能变了），buff_remove 停用");
+            removeDisabled = true;
+        }
+        if (cand::Active()) {
+            // 槽位 14 按 2 个参数调用（ProtoRemoveBuffs）：删掉的条数等于谓词匹配的条数，返回值和「删到东西」一致
+            std::size_t entriesAfter = 0;
+            std::uintptr_t first = 0;
+            const bool read = Table(actor, &first, &entriesAfter);
+            char text[160];
+            std::snprintf(text, sizeof(text), "条目 %zu -> %zu，谓词匹配 %u 条，返回 %d", entriesBefore, entriesAfter, pred.hits, removed);
+            cand::Record("ProtoRemoveBuffs", "remove_matches_predicate", text,
+                read && entriesBefore >= entriesAfter && entriesBefore - entriesAfter == pred.hits && removed == (pred.hits > 0));
+            cand::Record("StdFunctionSize", "function_slack_untouched", slackClean ? "余量没有被写" : "游戏写到了余量里", slackClean);
         }
         PruneTags(r.actor, actor);
         Outcome o;
@@ -845,12 +978,45 @@ struct Combat::Impl {
             if (!G_LibraryIndex(deps.addr->buffLibraryIndex, map, hash, &inst) || !inst) {
                 return Fail(DD_COMBAT_E_GAME, "在 Buff 库里插入定义时出了异常");
             }
+            if (cand::Active()) {
+                // map 的 operator[] 按 2 个参数调用（ProtoBuffLibraryIndex）：返回的就是插入后按键找到的节点的值
+                const std::uintptr_t found = MapFind(map, hash);
+                cand::Record("ProtoBuffLibraryIndex", "index_returns_inserted_value",
+                    found == inst ? "返回值等于插入后按键找到的节点 +MapNodeValue" : "返回值和按键找到的节点不一致", found == inst);
+            }
         }
         if (!G_FillDefinition(inst, &def)) {
             return Fail(DD_COMBAT_E_GAME, "写定义字段时出了异常");
         }
         buffOwners.Set(hash, owner, id);
         return Outcome{};
+    }
+
+    // ApplyEffect 之后的填充和哨兵检查（U1 修复 FE，审核 C 的阻断 2）：游戏写到的最高位置超过清单的大小、或者哨兵被改写，说明结果对象
+    // 变大了，停用 effect_apply、记错误。候选模式下同时写核对记录（EffectApplyResultSize 和三个原型项）
+    void CheckApplyResult(const ApplyArgs& args)
+    {
+        char text[220];
+        std::snprintf(text, sizeof(text), "游戏写到了结果缓冲的 +0x%zX（清单的大小 0x%zX，缓冲 0x%zX），哨兵%s", args.extent, kEffectApplyResultSize,
+            kEffectApplyResultBuffer, args.sentinelOk ? "完好" : "被改写");
+        if (!args.sentinelOk || args.extent > kEffectApplyResultSize) {
+            applyDisabled = true;
+            applyDisabledWhy = std::string(text) + "（EffectApplyResultSize 可能变了）";
+            Log(DD_LOG_ERROR, "combat：ApplyEffect 的结果对象比清单大，effect_apply 停用：" + applyDisabledWhy);
+        }
+        if (!cand::Active()) {
+            return;
+        }
+        cand::Record("EffectApplyResultSize", "apply_result_extent", text, args.sentinelOk && args.extent == kEffectApplyResultSize);
+        cand::Record("ProtoApplyEffect", "apply_returns_out", args.returnedOut ? "按 12 个参数调用，返回值就是传入的结果缓冲" : "返回值不是传入的结果缓冲",
+            args.returnedOut && args.extent > 0);
+        char roll[80];
+        std::snprintf(roll, sizeof(roll), "PrngFloat 返回 %g", static_cast<double>(args.roll));
+        cand::Record("ProtoPrngFloat", "prng_in_unit_interval", roll, std::isfinite(args.roll) && args.roll >= 0.0f && args.roll < 1.0f);
+        if (args.vecBefore[0] != 0) {  // 有元素时才看得出释放有没有生效
+            const bool cleared = args.vecAfter[0] == 0 && args.vecAfter[1] == 0 && args.vecAfter[2] == 0;
+            cand::Record("ProtoFreeU32Vector", "free_clears_vector", cleared ? "释放后 first/last/end 都为空" : "释放后 vector 不为空", cleared);
+        }
     }
 
     Outcome DoApply(const EffectRequest& r)
@@ -871,6 +1037,9 @@ struct Combat::Impl {
         if (!performer || !target) {
             return Fail(DD_COMBAT_E_ACTOR, "performer 或 target 的句柄解析失败");
         }
+        if (applyDisabled) {
+            return Fail(DD_COMBAT_E_UNAVAILABLE, "effect_apply 已停用：" + applyDisabledWhy);
+        }
         ApplyArgs args{ a->applyEffect, a->prngFloat, a->freeU32Vector, a->gamePrng, performer, target, effect, 0 };
         bool ok = false;
         {
@@ -880,6 +1049,7 @@ struct Combat::Impl {
         if (!ok) {
             return Fail(DD_COMBAT_E_GAME, "调用 ApplyEffect 时出了异常");
         }
+        CheckApplyResult(args);
         Outcome o;
         o.count = args.guids;
         return o;
@@ -941,6 +1111,15 @@ struct Combat::Impl {
         }
         if (!parsed) {
             return Fail(DD_COMBAT_E_GAME, "调用 4F02D0 解析 effect 时出了异常");
+        }
+        if (cand::Active()) {
+            // 解析函数按 2 个参数调用（ProtoParseEffectFile）：解析后每个名字都在 effect map 里
+            std::size_t found = 0;
+            for (const auto& name : names) {
+                found += FindEffect(GameHash(name)) ? 1 : 0;
+            }
+            cand::Record("ProtoParseEffectFile", "parse_defines_names",
+                "解析后找到 " + std::to_string(found) + "/" + std::to_string(names.size()) + " 个 effect", found == names.size());
         }
         std::string missing;
         for (const auto& name : names) {
@@ -1445,10 +1624,48 @@ const char* Combat::Impl::ResultTextOf(std::uint32_t code)
 
 namespace {
 
+// ---- 候选版本的核对记录（U1 修复 FE，candidate.h）：buff 和规则 hook 的 detour 按原型项转发参数，候选模式下头几次调用时看参数合不合理。
+// 规则判定每秒上万次，每个 detour 只看前 kCandCalls 次 ----
+constexpr int kCandCalls = 4;
+
+bool CandReadable(const void* p, std::size_t n)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!p || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    return static_cast<const std::uint8_t*>(p) + n <= static_cast<const std::uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+// group 是 Buff::Group（开头是 vector<GroupEntry>），entry 指向它里面的一个元素
+bool CandEntryInGroup(const void* group, const void* entry)
+{
+    if (!CandReadable(group, kStdVectorSize)) {
+        return false;
+    }
+    const auto first = Rd<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(group) + kStdVectorFirst);
+    const auto last = Rd<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(group) + kStdVectorLast);
+    const auto e = reinterpret_cast<std::uintptr_t>(entry);
+    return first && first <= e && e < last && (e - first) % kBuffEntrySize == 0;
+}
+
 void* __fastcall GroupAddDetour(void* group, std::uint32_t guid, const void* inst)
 {
     auto* impl = g_impl;
+    static std::atomic<int> seen{ 0 };
+    const bool check = cand::Active() && seen.fetch_add(1) < kCandCalls;
     void* result = impl->origAdd(group, guid, inst);
+    if (check) {
+        // 3 个参数（ProtoBuffGroupAdd）：Instance 可读，push_back 之后 group 的最后一个元素的组 guid 就是第 2 个参数
+        const auto last = CandReadable(group, kStdVectorSize) ? Rd<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(group) + kStdVectorLast) : 0;
+        const bool inGroup = last && CandEntryInGroup(group, reinterpret_cast<const void*>(last - kBuffEntrySize));
+        const std::uint32_t stored = inGroup ? Rd<std::uint32_t>(last - kBuffEntrySize + kBuffEntryGuid) : 0;
+        char text[160];
+        std::snprintf(text, sizeof(text), "guid=%u，group 最后一个元素%s读得出，它的组 guid=%u", guid, inGroup ? "" : "没", stored);
+        (void)result;
+        cand::Record("ProtoBuffGroupAdd", "group_add_returns_entry", text, CandReadable(inst, kBuffInstanceSize) && inGroup && stored == guid);
+        cand::Record("BuffEntryGuid", "entry_guid_matches", text, inGroup && stored == guid);
+    }
     impl->OnAdded(group, guid);
     return result;
 }
@@ -1456,6 +1673,13 @@ void* __fastcall GroupAddDetour(void* group, std::uint32_t guid, const void* ins
 void* __fastcall GroupEraseDetour(void* group, void* out, void* entry)
 {
     auto* impl = g_impl;
+    static std::atomic<int> seen{ 0 };
+    if (cand::Active() && seen.fetch_add(1) < kCandCalls) {
+        // 3 个参数（ProtoBuffGroupErase）：第 3 个是 group 的 vector 里的一个元素，第 2 个是可写的返回值
+        const bool inGroup = CandEntryInGroup(group, entry);
+        cand::Record("ProtoBuffGroupErase", "erase_entry_in_group", inGroup ? "要删的元素在 group 的 vector 里" : "要删的元素不在 group 里",
+            inGroup && CandReadable(out, 8));
+    }
     impl->OnErasing(group, entry);
     void* result = impl->origErase(group, out, entry);
     return result;
@@ -1465,6 +1689,14 @@ std::uint64_t __fastcall UpkeepDetour(void* actor, void* filter, int type)
 {
     auto* impl = g_impl;
     const auto a = reinterpret_cast<std::uintptr_t>(actor);
+    static std::atomic<int> seen{ 0 };
+    if (cand::Active() && seen.fetch_add(1) < kCandCalls) {
+        // 3 个参数（ProtoBuffDurationUpkeep）：第 1 个是 actor，第 3 个是持续时间类型（EnumDuration 的范围）
+        char text[120];
+        std::snprintf(text, sizeof(text), "actor=%p %s，持续时间类型=%d", actor, impl->IsActor(a) ? "是 actor" : "不是 actor", type);
+        cand::Record("ProtoBuffDurationUpkeep", "detour_args_plausible", text,
+            impl->IsActor(a) && type >= 0 && type < static_cast<int>(kEnumDuration));
+    }
     if (!impl->Dispatching(impl->buffTick) || !impl->IsActor(a)) {
         return impl->origUpkeep(actor, filter, type);
     }
@@ -1491,6 +1723,22 @@ bool __fastcall RuleDetour(void* self, const void* inst, const void* p3, void* t
 {
     auto* impl = g_impl;
     const auto* p = static_cast<const std::uint8_t*>(inst);
+    static std::atomic<int> seen{ 0 };
+    if (cand::Active() && seen.load(std::memory_order_relaxed) < kCandCalls && seen.fetch_add(1) < kCandCalls) {
+        // 5 个参数（ProtoBuffRuleActive）：第 1 个是 actor，第 2 个是 Instance（规则类型在 EnumRule 的范围），第 4 个是空或 actor
+        const bool instOk = CandReadable(inst, kBuffInstanceSize);
+        std::int32_t rule = -1;
+        if (instOk) {
+            std::memcpy(&rule, p + kInstRule, 4);
+        }
+        const bool selfActor = impl->IsActor(reinterpret_cast<std::uintptr_t>(self));
+        const bool targetOk = !target || impl->IsActor(reinterpret_cast<std::uintptr_t>(target));
+        char text[160];
+        std::snprintf(text, sizeof(text), "self %s actor，Instance%s可读、规则类型=%d，目标 %s", selfActor ? "是" : "不是", instOk ? "" : "不",
+            rule, target ? (targetOk ? "是 actor" : "不是 actor") : "为空");
+        cand::Record("ProtoBuffRuleActive", "detour_args_plausible", text,
+            selfActor && instOk && rule >= 0 && rule < static_cast<int>(kEnumRule) && targetOk);
+    }
     if (p) {
         std::int32_t ruleType = 0;
         std::memcpy(&ruleType, p + kInstRule, 4);

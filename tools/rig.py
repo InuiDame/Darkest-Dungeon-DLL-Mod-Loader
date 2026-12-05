@@ -7,10 +7,17 @@
   refresh             补上新增的 Mod 和数据目录，重写 start.bat
   deploy <方案>       部署构建产物，方案见 PROFILES；换方案时先删掉上一个方案部署的文件和 Lua Mod 目录，
                       方案外的 DDModLoader\\cfg\\DDLua.cfg 改名备份
-  run [--seconds N]   启动游戏，N 秒后强杀；默认带 -skipfeflowintro 跳过开场动画，--intro 不跳过。
-                      强杀可能碰上写存档，进存档的长流程改用测试目录的 start.bat，在游戏里正常退出
+  run [--seconds N] [--candidate] [--assume-unknown] [--no-kill]
+                      启动游戏，N 秒后强杀；默认带 -skipfeflowintro 跳过开场动画，--intro 不跳过。
+                      强杀可能碰上写存档，进存档的长流程用 --no-kill（等游戏自己退出），或者用测试目录的 start.bat。
+                      --candidate（U1 修复 FE，ADR 0036「候选版本」）：设环境变量 DD_LAYOUT_CANDIDATE=<测试目录里 Darkest.exe
+                      的 SHA1>，DDCore 在构建里有这个 SHA1 的 DD_CANDIDATE_BUILD 时按候选版本运行（布局核对按已知版本处理、写结构化
+                      核对记录）。--assume-unknown：设 DD_LAYOUT_ASSUME_UNKNOWN=1（已知版本按未知版本处理；和 --candidate 一起用时
+                      在已知版本上模拟候选运行）。两个开关都不给时，从外面继承来的这两个环境变量照旧传下去，并打印一行提醒。
+                      启动前在 DDModLoader\\log 写 .rig-run.json（启动时间、exe 的 SHA1、开关），save-log 按它把旧文件分开
   save-log <名字>     游戏退出后把测试目录的 DDModLoader\\log 复制到 build/rig_logs/<名字>（保留修改时间，
-                      附上当时的方案和部署时间）；目标已存在时拒绝，不覆盖、不套层
+                      附上当时的方案和部署时间）；目标已存在时拒绝，不覆盖、不套层。有 .rig-run.json 时，修改时间早于那次
+                      启动的文件放进副本的 stale_not_this_run/（审核 C 备注 5：日志目录里有别的运行留下的旧文件）
   tamper-persist <key> [--what roster|raid] [--current-only] [--restore]
                       P4 场景构造「旁路和存档不一致」：游戏停在主菜单（或没运行）时，把测试目录里 DDLua/<key>.ddsave
                       和上一代 .prev 头里记的名册（或 raid）哈希各改一位（--current-only 只改当前一代，上一代一致时
@@ -169,6 +176,15 @@ PROFILES = {
         "lua_mod_files": {
             "DDLuaTest_shield_lite": {"heroes/crusader/crusader.info.darkest": lambda: crusader_smite_shield()},
         },
+    },
+    # U1 修复 FE：候选版本的运行（ADR 0036「候选版本」，用户场景见 docs/11-candidate-scenario.md）。DDCore + DDLua（默认配置：声明持久化，
+    # persist 的 hook 才装）+ test_events（事件和 Query 负载的核对记录）+ test_combat（城镇、走廊、战斗中的写操作，触发 combat 的原型
+    # 核对）+ probe_layout（游戏数据结构的核对记录）。不带 Lua Mod。用 rig.py run --candidate 启动，跑完用 tools/candidate_check.py 检查
+    "candidate": {
+        "loader": "DDModLoader",
+        "mods": {"DD Mod Lib": ["DDCore", "DDLua"], "DDEventsTest": ["test_events"], "DDCombatTest": ["test_combat"],
+                 "DDProbe": ["probe_layout"]},
+        "files": {"DDModLoader/cfg/test_combat.cfg": lambda: test_combat_cfg()},
     },
     # P4-0C：buff、effect、规则、tray、存档读写的运行探针 probe_p4，只带 DDCore，不带 DDLua 和 Lua Mod。
     # 另写一份 DDModLoader\cfg\probe_p4.cfg：active = 1 打开主动测试（加、删测试 buff，施加 effect，运行时解析
@@ -692,17 +708,51 @@ def project_title(path):
     return match.group(1) if match else "（没有标题）"
 
 
+RUN_META = ".rig-run.json"  # run 写进测试目录 DDModLoader\log 的说明：启动时间、exe 的 SHA1、开关（save-log 按它分开旧文件）
+CANDIDATE_ENV = "DD_LAYOUT_CANDIDATE"
+ASSUME_UNKNOWN_ENV = "DD_LAYOUT_ASSUME_UNKNOWN"
+
+
+def run_env(args, exe_sha1):
+    """游戏进程的环境变量（U1 修复 FE）：--candidate 设 DD_LAYOUT_CANDIDATE 为测试目录里 exe 的 SHA1，--assume-unknown 设
+    DD_LAYOUT_ASSUME_UNKNOWN=1。DDCore 只在 exe 在测试目录里、值等于 SHA1、构建里有这个 SHA1 的候选记录时认候选开关
+    （game::DecideCandidate），这里只负责设。返回 (环境, 说明)。"""
+    env = dict(os.environ)
+    notes = []
+    if args.candidate:
+        env[CANDIDATE_ENV] = exe_sha1
+        notes.append(f"{CANDIDATE_ENV}={exe_sha1}")
+    elif CANDIDATE_ENV in env:
+        notes.append(f"继承的 {CANDIDATE_ENV}={env[CANDIDATE_ENV]}（没给 --candidate）")
+    if args.assume_unknown:
+        env[ASSUME_UNKNOWN_ENV] = "1"
+        notes.append(f"{ASSUME_UNKNOWN_ENV}=1")
+    elif ASSUME_UNKNOWN_ENV in env:
+        notes.append(f"继承的 {ASSUME_UNKNOWN_ENV}={env[ASSUME_UNKNOWN_ENV]}（没给 --assume-unknown）")
+    return env, notes
+
+
 def cmd_run(args):
     require_stopped()
     require_rig()
     require_own_dirs()  # 游戏往 DDModLoader\log 写日志，它是联接时日志会写到别处（审核 R3B-备注1）
-    command = [str(RIG / "_windows" / "win64" / "Darkest.exe")]
+    exe = RIG / "_windows" / "win64" / "Darkest.exe"
+    command = [str(exe)]
     if not args.intro:
         command.append("-skipfeflowintro")
-    process = subprocess.Popen(command, cwd=RIG)
+    exe_sha1 = sha1(exe)
+    env, notes = run_env(args, exe_sha1)
+    for note in notes:
+        print(f"环境变量：{note}")
+    log_dir = RIG / "DDModLoader" / "log"
+    log_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
+    meta = {"started_at": started, "exe_sha1": exe_sha1, "candidate": bool(args.candidate), "assume_unknown": bool(args.assume_unknown),
+            "env": {k: env[k] for k in (CANDIDATE_ENV, ASSUME_UNKNOWN_ENV) if k in env}, "seconds": None if args.no_kill else args.seconds}
+    write_text_file(log_dir / RUN_META, json.dumps(meta, indent=1, ensure_ascii=False))
+    process = subprocess.Popen(command, cwd=RIG, env=env)
     try:
-        code = process.wait(timeout=args.seconds)
+        code = process.wait(timeout=None if args.no_kill else args.seconds)
         print(f"游戏退出，退出码 {code:#x}，运行 {time.time() - started:.0f} 秒")
     except subprocess.TimeoutExpired:
         process.kill()
@@ -713,7 +763,7 @@ def cmd_run(args):
 def rig_written_paths():
     """rig.py 会往测试目录写、而真实安装里本不该有的文件和目录（相对游戏根目录）。
     deploy 为插件建的目录（DD Mod Lib 除外，真实安装本来就有）也在内（审核 R2B-备注6）。"""
-    paths = {"_windows/win64/dbghelp.pdb", "start.bat", ".rig.json", *managed_paths()}
+    paths = {"_windows/win64/dbghelp.pdb", "start.bat", ".rig.json", f"DDModLoader/log/{RUN_META}", *managed_paths()}
     for profile in PROFILES.values():
         paths.update(f"mods/{mod}" for mod in profile["mods"] if mod not in COPIED_MODS)
     return sorted(paths)
@@ -806,6 +856,22 @@ def cmd_save_log(args):
         sys.exit(f"{dest} 已存在，换一个名字（不覆盖，也不往里面再套一层）")
     SAVED_LOGS.mkdir(parents=True, exist_ok=True)
     shutil.copytree(source, dest)  # copy2 保留修改时间，检查脚本靠它判断日志属于哪一次运行
+    # 审核 C 备注 5（U1 修复 FE）：日志目录里有别的运行留下的文件（例如上一个方案的 topics.json）。有 run 写的 .rig-run.json 时，
+    # 修改时间早于那次启动的文件挪进副本的 stale_not_this_run/（测试目录里的不动）
+    stale = []
+    run_meta = None
+    if (dest / RUN_META).is_file():
+        try:
+            run_meta = json.loads((dest / RUN_META).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            run_meta = None
+    if run_meta and isinstance(run_meta.get("started_at"), (int, float)):
+        for entry in sorted(dest.rglob("*")):
+            if entry.is_file() and entry.name != RUN_META and entry.stat().st_mtime < run_meta["started_at"]:
+                target = dest / "stale_not_this_run" / entry.relative_to(dest)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                entry.rename(target)
+                stale.append(str(entry.relative_to(dest)))
     state = load_state()
     when, when_source = deploy_time(state)
     cfg = RIG / "DDModLoader" / "cfg"
@@ -818,9 +884,17 @@ def cmd_save_log(args):
         "lua_mods": state.get("managed_dirs", []),
         "cfg_files": sorted(os.listdir(cfg)) if cfg.is_dir() else [],
         "dbghelp_sha1": sha1(RIG / "_windows" / "win64" / "dbghelp.dll"),
+        "run": run_meta,
+        "stale_not_this_run": stale,
     }
     (dest / LOG_META).write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"已复制到 {dest}（方案 {meta['profile']}，部署时间 {text_time(when)}）")
+    if run_meta is None:
+        print("  没有 .rig-run.json（不是 rig.py run 启动的，或者是旧版本的 rig.py）：没有分开旧文件")
+    elif stale:
+        print(f"  早于这次启动的 {len(stale)} 个文件放进了 stale_not_this_run/：{'、'.join(stale[:8])}{' …' if len(stale) > 8 else ''}")
+    if run_meta and (run_meta.get("candidate") or run_meta.get("assume_unknown")):
+        print(f"  这次运行的开关：{run_meta.get('env')}")
     for log in ("DDCore.log", "DDLua.log", "probe_p3c.log"):
         path = dest / log
         if path.exists():
@@ -1114,6 +1188,9 @@ def main():
     run = commands.add_parser("run")
     run.add_argument("--seconds", type=int, default=45)
     run.add_argument("--intro", action="store_true", help="不跳过开场动画")
+    run.add_argument("--candidate", action="store_true", help="设 DD_LAYOUT_CANDIDATE 为测试目录里 exe 的 SHA1（候选版本，ADR 0036）")
+    run.add_argument("--assume-unknown", action="store_true", help="设 DD_LAYOUT_ASSUME_UNKNOWN=1（已知版本按未知版本处理）")
+    run.add_argument("--no-kill", action="store_true", help="不强杀，等游戏自己退出（用户场景）")
     run.set_defaults(handler=cmd_run)
     tamper = commands.add_parser("tamper-persist")
     tamper.add_argument("key", help="旁路文件的 key（Lua Mod 的 id，例如 p4c_persist）")

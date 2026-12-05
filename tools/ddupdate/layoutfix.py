@@ -6,6 +6,10 @@
      1、2 之前先做依据位置核对（position.py，和 verify 同一套）：唯一命中要落在基线里这条依据的指令对齐到的位置，
      对不上（疑似依据误绑定）按 3 重新找。没法对照（unknown）时不当作成立（U1 修复 FB，审核 A 的 B1）：也按 3 重新找，
      3 要靠指令对齐确认位置；找不到或确认不了时这条依据记为「位置无法确认」（见下面的佐证规则）。
+     U1 修复 FC（审核 B 的阻断 1）：只有 agree 算位置确认过；位置核对已经没有「按定义不用核对」的 skip，unknown 和 skip 都
+     不算对上。起点是虚表槽（VSLOT、VSLOT_VALUE）、读到的值变了时，另外要求整张虚表没有平移（position.table_status 是
+     same）才把它当作字段变化，否则记为「位置无法确认」，原因写明槽里的函数可能换了（虚表多了一个同形状的 getter 时，槽 5
+     读到的是新 getter 的位移，审核 B 的 getter5 样本）。
   3. 模式不唯一命中（或位置对不上、没法对照）：
      a. 放宽依据模式（每条指令的位移、立即数都写成 ??）在范围里唯一命中；
      b. 放宽后多处命中时，用基线里这条依据命中的指令下标（insn_index）和旧函数的 token 序列（基线的特征码函数或
@@ -17,10 +21,12 @@
      新模式尽量保住原模式的范围（原来在要读的指令前后各有几条指令，新模式也带上几条），只在保不住时退回最短的唯一模式，
      并在报告里写明（FA 收紧过的依据带着同一串复制和界标，退回最短模式会丢掉这层保护）。
   佐证规则（B1）：「位置无法确认」的依据最多让这一项需要人工，除非同一项里另有位置确认过的依据（位置对上，或者重新定位时
-  指令对齐一致）给出同样的值；没有佐证的项报需要人工，原因写进 report.txt。预演 verify 再按同样的规则（verify.py 的
+  指令对齐一致）给出同样的值；没有佐证的项报需要人工，原因写进 report.txt。佐证的依据要真的约束这一项的值（U1 修复 FC，
+  审核 B 备注 9）：read=NONE、mul=0 的依据不给值，不能当佐证。预演 verify 再按同样的规则（verify.py 的
   「无法确认」）复核一遍，不通过的改成需要人工。
   4. 起点依赖这一项的值（VSLOT_VALUE、HIT_VALUE）的依据不成立时，在一定范围里搜索新值（虚表槽号 0..原值+32，
-     命中偏移 0..max(256, 2*原值)），所有这类依据都成立的值恰好一个时提议它（中）。
+     命中偏移 0..max(256, 2*原值)），所有这类依据都成立、位置核对都对上（agree，U1 修复 FC 之前是「不是 disagree」）的值
+     恰好一个时提议它（中）。
 一项的全部提议必须一致，不一致报「需要人工」。rel 是别的清单项时用它的新值，所以整个过程迭代到不再变化（最多 6 轮）。
 最后用新值（和新模式）把这一项的全部依据再求值一遍，全部成立；有离线检查的，用新值重跑，全部通过。
 只有离线依据的项：离线检查通过就是 ok，不通过报「需要人工」（离线检查不给出新值）。没有静态依据的项不修，列进
@@ -35,7 +41,7 @@ from . import offline as offline_mod
 from . import regen
 from .fingerprint import token
 from .image import compile_pattern
-from .position import ORIGIN_BY_VALUE, PositionCheck
+from .position import AGREE, DISAGREE, ORIGIN_BY_VALUE, TABLE_SAME, PositionCheck
 
 ROUNDS = 6
 SLOT_EXTRA = 32
@@ -85,7 +91,7 @@ class ItemFix:
     def to_json(self):
         return {"need": self.need, "check": self.check, "old": self.old, "new": self.new, "status": self.status,
                 "confidence": self.confidence, "evidence": [e.to_json() for e in self.evidence], "offline": self.offline,
-                "reasons": self.reasons, "notes": self.notes}
+                "reasons": list(dict.fromkeys(self.reasons)), "notes": list(dict.fromkeys(self.notes))}
 
 
 def manifest_view(manifest, values):
@@ -240,9 +246,15 @@ class LayoutRepair:
         unknown = ""
         if er.status == "ok" or changed:
             pos, why = self.position(view, ev, er.hit)
-            if pos == "disagree":
+            if changed and pos == AGREE and ev.origin in ("VSLOT", "VSLOT_VALUE"):
+                # 由虚表槽读出来的值变了：整张虚表没有平移才当作字段变化（见文件开头）
+                table, text = self.pos.table_status(self.sig_results, ev.sig)
+                if table != TABLE_SAME:
+                    pos, why = "unknown", f"读到的值变了，但{text}，槽里的函数可能换了，不能当作字段变化"
+            if pos == DISAGREE:
                 suspect = f"命中位置和基线不一致（疑似依据误绑定）：{why}"
-            elif pos == "unknown":
+            elif pos != AGREE:
+                # unknown 和 skip 都不算对上（U1 修复 FC，审核 B 的阻断 1）
                 unknown = f"命中位置没法和基线对照（{why}）"
             elif er.status == "ok":
                 fix.method = "依据成立"
@@ -320,8 +332,9 @@ class LayoutRepair:
             values[item.id] = v
             view = manifest_view(self.manifest, values)
             results = [(ev, evidence_mod.evaluate(self.image, view, self.sig_results, ev)) for ev in evs]
-            # 槽号：依据成立之外，槽里的函数还要和基线里的是同一个函数（position.py 的第 5 条）
-            if all(er.status == "ok" and self.pos.check(view, self.sig_results, ev, er.hit)[0] != "disagree"
+            # 槽号：依据成立之外，槽里的函数还要和基线里的是同一个函数（position.py 的第 6 条）。U1 修复 FC：要求对上
+            # （agree），没法对照不算
+            if all(er.status == "ok" and self.pos.check(view, self.sig_results, ev, er.hit)[0] == AGREE
                    for ev, er in results):
                 found.append(v)
                 if len(found) > 1:
@@ -404,8 +417,9 @@ class LayoutRepair:
         for ef in fix.evidence:
             if not ef.unconfirmed:
                 continue
-            backers = [o for o in fix.evidence if o is not ef and o.confirmed
-                       and (o.proposal is None or ef.proposal is None or o.proposal == ef.proposal)]
+            # 佐证要给出值、而且值相同（U1 修复 FC，审核 B 备注 9：read=NONE、mul=0 的依据不约束值，原来也算佐证）
+            want = ef.proposal if ef.proposal is not None else current
+            backers = [o for o in fix.evidence if o is not ef and o.confirmed and o.proposal is not None and o.proposal == want]
             if backers:
                 fix.notes.append(f"依据 {ef.index} 位置无法确认（{ef.unconfirmed}），由依据 {[o.index for o in backers]} 佐证")
             else:

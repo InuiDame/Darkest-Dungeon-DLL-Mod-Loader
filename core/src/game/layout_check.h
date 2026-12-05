@@ -10,6 +10,8 @@
 // 校验入口），以及 DD_ENTRY 和入口字节的比较（运行时入口可能已被旧式 DLL 改过，hook 引擎会串联）。对照测试把 Python
 // 只因这些检查判失效的特征码单列（cpp_compare.py 的说明）。HOOK 的命中位置必须是函数入口（sigs.py 的 check_hook 里
 // 「命中位置不是函数入口」）这一条两边都做（U1 修复 FA，CheckHookEntry），已知版本和未知版本都做。
+// U1 修复 FD（审核 B 的阻断 2）：layout.inc 的 DD_GROUP 在这里展开，组也是运行时的单位（EvaluateGroups、BuildGate），
+// 组级结论和 verify 的 groups 逐组对照。DD_STRUCT、DD_FIELDS、DD_POSITIONAL 只给 Python 用，这里展开成空。
 
 #include <cstddef>
 #include <cstdint>
@@ -148,11 +150,21 @@ struct EvidenceDef {
     std::uint32_t index = 0;  // 同一项里的序号（从 0 起），和 verify 的 JSON 一致
 };
 
+// 组（layout.inc 的 DD_GROUP）：一起变的项，成员是清单项或特征码，按 DD_GROUP 里的顺序。U1 修复 FB 起给 tools/ddupdate 的
+// 同组升级用；U1 修复 FD（审核 B 的阻断 2）起也是运行时的单位，规则见 EvaluateGroups、BuildGate
+struct GroupDef {
+    const char* id;
+    const char* text;
+    std::vector<std::string_view> members;  // 指向 DD_GROUP 展开出的字符串常量
+};
+
 const std::vector<SigDef>& Signatures();
 const std::vector<ItemDef>& Items();
 const std::vector<EvidenceDef>& Evidence();
-int FindSig(std::string_view id);   // 没有时 -1
-int FindItem(std::string_view id);  // 没有时 -1
+const std::vector<GroupDef>& Groups();
+int FindSig(std::string_view id);    // 没有时 -1
+int FindItem(std::string_view id);   // 没有时 -1
+int FindGroup(std::string_view id);  // 没有时 -1
 std::string Describe(const EvidenceDef& ev);
 
 // ---------------------------------------------------------------- 特征码解析
@@ -169,6 +181,9 @@ struct SigResult {
     std::uint32_t selectedCount = 0;  // 选中的类名表的项数
     std::vector<std::uint32_t> candidates;
     std::string problem;
+    // 失效来自运行时核对之外：对照测试的 --sig-fail 按 Python 独有的静态检查把它置为失效（U1 修复 FD）。依据照样按特征码
+    // 失效求值，组规则不把它当成不成立的成员（verify.group_verdicts 只算运行时也做的检查）。DDCore 里始终是 false
+    bool external = false;
 };
 
 // HOOK 的入口检查（sigs.py 的 check_hook 里同名的一条）：命中位置落在异常目录记录的某个函数里、却不是那个函数的入口时
@@ -301,10 +316,17 @@ enum class ItemState {
 };
 const char* StateText(ItemState state);
 
+// 一个组的运行时结论（U1 修复 FD，审核 B 的阻断 2）
+struct GroupResult {
+    bool ok = true;
+    std::vector<std::string_view> triggers;  // 运行时不成立的成员，按组里的顺序
+};
+
 struct CheckReport {
     std::vector<EvidenceResult> evidence;  // 按 Evidence() 的顺序
     std::vector<ItemState> items;          // 按 Items() 的顺序
     std::vector<std::string> misbound;     // 同一性依据不成立的特征码
+    std::vector<GroupResult> groups;       // 按 Groups() 的顺序（RunCheck 末尾按 EvaluateGroups 填）
     double micros = 0;                     // 全部依据的求值耗时（含函数表）
     double tableMicros = 0;
 };
@@ -313,15 +335,43 @@ struct CheckReport {
 CheckReport RunCheck(const ImageView& image, const Scanner& scanner, const std::vector<SigResult>& sigs,
     const FunctionTable* table = nullptr);
 
+// 组规则（U1 修复 FD，审核 B 的阻断 2；和 tools/ddupdate/verify.py 的 group_verdicts 同义，对照测试逐组比较）：组里有一个
+// 成员运行时不成立，整组不成立。不成立的成员：
+//   - RUNTIME 清单项的结论是 Fail 或 Blocked（依据不成立、锚点特征码失效，或者依据的起点、rel 是同一性依据不成立的特征码）；
+//   - 特征码扫描过却失效（命中次数、必需 GLOBAL 的节、HOOK 的函数入口），或者同一性依据不成立。DDCore 不扫描的 LOADER、
+//     对照测试 --sig-fail 置为失效的（external）不算。
+// NONE、OFFLINE 项不会让组不成立（运行时核对不了），组不成立时它们依赖的能力一起停用（BuildGate）。只看 items、misbound
+// 和 sigs，所以手工构造的 CheckReport 也能用（单元测试）
+std::vector<GroupResult> EvaluateGroups(const CheckReport& report, const std::vector<SigResult>& sigs);
+
 // 按 ADR 0036 的策略生成停用开关。knownBuild：exe 的 SHA1 在 DD_KNOWN_BUILD 里（accept 时离线核对过）。
 // log 收到人读的说明（每个停用、每个只读能力的警告各一行）。
 // 例外：依赖表里的 core（DDCore 整体）不因「只能离线核对、没有静态依据」停用，只警告（DDCore 自己的每帧 hook 原型
 // 不能运行时核对，按「写」停用就等于未知版本 DDCore 整体停用，即方案 C；ADR 0036 列为局限，由用户定），core 仍在
-// 不成立、没法求值时停用；loader 由加载器自己核对（唯一命中、DD_ENTRY、函数入口、偷取字节数），DDCore 不管
+// 不成立、没法求值时停用；loader 由加载器自己核对（唯一命中、DD_ENTRY、函数入口、偷取字节数），DDCore 不管。
+// 组规则（U1 修复 FD，审核 B 的阻断 2）：EvaluateGroups 判为不成立的组，组里每个成员都按不成立处理，依赖表里的能力和主题
+// 全部停用（读写都停，主题整条停用），每个不成立的组记一行错误。特征码成员（自己没失效的）停用它的依赖表。组里有必需项
+// （依赖表里有 core）时 DDCore 整体停用，没有例外（ADR 0036 的代价）。已知版本上全部组都成立，不受影响
+// candidate（U1 修复 FE，ADR 0036「候选版本」）：候选模式（game::DecideCandidate 生效）。这时 knownBuild 也是 true，停用开关和
+// 已知版本完全相同，只有说明文字不同（只能离线核对、没有静态依据的项靠候选运行的结构化核对记录确认）
 struct PolicyLine {
     int level = 0;  // 0 信息、1 警告、2 错误
     std::string text;
 };
-Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bool knownBuild, std::vector<PolicyLine>* log);
+Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bool knownBuild, std::vector<PolicyLine>* log,
+    bool candidate = false);
+
+// 特征码能不能给 DDCore 用（U1 修复 FE，审核 C 应修 3 的 K4）：game::Resolve 按它给地址，dd_layout_compare 按它输出被扣下的
+// 特征码（JSON 的 withheld），单元测试直接核对。按 Signatures() 的顺序：
+//   - 失效（!ok）：不给，problem 是 SigResult::problem；
+//   - 同一性依据不成立：不给（withheld）；
+//   - 所在的组不成立（report.groups，EvaluateGroups 的结论）：不给（withheld），problem 写明组名；
+//   - 其余给地址。LOADER 照同样的规则算（DDCore 里它没扫描、算失效；Resolve 本来就跳过它）
+struct SigUse {
+    bool usable = false;
+    bool withheld = false;  // 自己成立却不给地址
+    std::string problem;
+};
+std::vector<SigUse> UsableSignatures(const CheckReport& report, const std::vector<SigResult>& sigs);
 
 }  // namespace ddc::game::check

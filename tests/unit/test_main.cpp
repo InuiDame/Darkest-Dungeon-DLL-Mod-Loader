@@ -1,15 +1,21 @@
 // 不依赖游戏的单元测试：依赖排序、ABI 协商、PE 导出解析、入口解码、hook 链（假函数）、
 // 任务队列、生命周期订阅、状态机判定（含探索序号）、actor 句柄的解析（假内存布局）、combat 逻辑、persist 旁路
-// （格式、合并、原子写入、一致性判断、backup 同步、标签表）。
+// （格式、合并、原子写入、一致性判断、backup 同步、标签表）、布局核对（映像、扫描、依据、停用策略、组规则）、内置主题的
+// 「写」归类（事件系统、combat、persist 的主题注册代码，地址全空）。
 // 运行：xmake build dd_core_tests && xmake run dd_core_tests [DLL 目录]
 // 给出 DLL 目录时额外校验真实构建出来的 DLL 的协议判定。
 
+#include "../../common/dll_config.h"
 #include "../../common/pattern.h"
 #include "../../common/pe_exports.h"
+#include "../../core/src/candidate.h"
+#include "../../core/src/game/game.h"
+#include "../../core/src/combat/combat.h"
 #include "../../core/src/combat/logic.h"
 #include "../../core/src/events/access.h"
 #include "../../core/src/events/churn_log.h"
 #include "../../core/src/events/hub.h"
+#include "../../core/src/events/system.h"
 #include "../../core/src/game/actors.h"
 #include "../../core/src/game/layout_check.h"
 #include "../../core/src/game/phase_tracker.h"
@@ -17,6 +23,7 @@
 #include "../../core/src/hook/prologue.h"
 #include "../../core/src/logic/abi.h"
 #include "../../core/src/logic/deps.h"
+#include "../../core/src/persist/persist.h"
 #include "../../core/src/persist/store.h"
 #include "../../core/src/runtime/lifecycle.h"
 #include "../../core/src/runtime/task_queue.h"
@@ -28,6 +35,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -3084,6 +3092,250 @@ void TestManifestTables()
     }
 }
 
+// 组（DD_GROUP）的展开和运行时的组规则（U1 修复 FD，审核 B 的阻断 2）
+void TestGroups()
+{
+    using check::Dep;
+    const auto& groups = check::Groups();
+    CHECK(groups.size() >= 45);
+    // 每个成员都是清单项或特征码（#__VA_ARGS__ 按逗号切开、去掉空白，换行写的成员列表也一样）
+    std::size_t members = 0;
+    for (const auto& g : groups) {
+        CHECK(g.id && g.text && !g.members.empty());
+        for (const auto m : g.members) {
+            ++members;
+            CHECK(check::FindItem(m) >= 0 || check::FindSig(m) >= 0);
+        }
+    }
+    CHECK(members >= 200);  // U1 修复 FD 时 45 个组共 213 个成员（和 tools/ddupdate/manifest.py 解析出的相同）
+    const int inst = check::FindGroup("BuffInstance");
+    CHECK(inst >= 0);
+    if (inst >= 0) {
+        const auto& m = groups[static_cast<std::size_t>(inst)].members;
+        CHECK(m.size() == 25 && m.front() == "InstSubType" && m.back() == "GameTextCap" &&
+            std::find(m.begin(), m.end(), std::string_view("InstAmount")) != m.end());
+    }
+    const int result = check::FindGroup("EffectApplyResult");
+    CHECK(result >= 0 && groups[static_cast<std::size_t>(result)].members.size() == 2);
+    CHECK(check::FindGroup("NoSuchGroup") < 0);
+
+    std::vector<check::SigResult> sigs(check::Signatures().size());
+    const auto groupOf = [&](const std::vector<check::GroupResult>& results, const char* id) -> const check::GroupResult* {
+        const int g = check::FindGroup(id);
+        return g >= 0 && static_cast<std::size_t>(g) < results.size() ? &results[static_cast<std::size_t>(g)] : nullptr;
+    };
+    // 全部成立：全部组成立
+    {
+        const auto results = check::EvaluateGroups(PassingReport(), sigs);
+        CHECK(results.size() == groups.size());
+        CHECK(std::all_of(results.begin(), results.end(), [](const check::GroupResult& r) { return r.ok && r.triggers.empty(); }));
+    }
+    // 审核 B 的阻断 2（amount、duration 换序）：InstDuration 不成立，InstAmount 的依据照样成立、值是错的。整组不成立，
+    // InstAmount 依赖的读能力（buff_read）也停；Instance 组的宽度项（NONE）依赖的 effect_get、skill 一起停
+    {
+        auto report = PassingReport();
+        SetItem(report, "InstDuration", check::ItemState::Fail);
+        const auto results = check::EvaluateGroups(report, sigs);
+        const auto* g = groupOf(results, "BuffInstance");
+        CHECK(g && !g->ok && g->triggers.size() == 1 && g->triggers[0] == "InstDuration");
+        const auto* other = groupOf(results, "Effect");
+        CHECK(other && other->ok);
+        const auto gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::CombatBuffRead) && gate.Off(Dep::CombatBuffDefine) && gate.Off(Dep::CombatRule));
+        CHECK(gate.Off(Dep::CombatEffectGet) && gate.Off(Dep::CombatSkill));  // GameTextCap 的依赖表
+        CHECK(gate.TopicOff("buff.add", false, nullptr) && !gate.Off(Dep::GameActor) && !gate.Off(Dep::Core));
+    }
+    // 只有 NONE、OFFLINE 项的变化不会让组不成立（运行时核对不了）
+    {
+        auto report = PassingReport();
+        SetItem(report, "EffectChance", check::ItemState::Offline);
+        SetItem(report, "InstStat", check::ItemState::Unverified);
+        const auto results = check::EvaluateGroups(report, sigs);
+        CHECK(std::all_of(results.begin(), results.end(), [](const check::GroupResult& r) { return r.ok; }));
+    }
+    // 特征码成员：扫描过却失效时组不成立，组里自己没失效的特征码停用它的依赖表；没扫描的（DDCore 里的 LOADER）、
+    // 对照测试置为失效的（external）不算
+    {
+        auto report = PassingReport();
+        auto local = sigs;
+        const int user = check::FindSig("UserServices");
+        const int ugc = check::FindSig("AppliedUgcVector");
+        CHECK(user >= 0 && ugc >= 0);
+        local[static_cast<std::size_t>(user)].scanned = true;
+        local[static_cast<std::size_t>(ugc)].scanned = true;
+        local[static_cast<std::size_t>(ugc)].ok = true;
+        std::vector<check::PolicyLine> log;
+        auto results = check::EvaluateGroups(report, local);
+        const auto* g = groupOf(results, "Ugc");
+        CHECK(g && !g->ok && g->triggers.size() == 1 && g->triggers[0] == "UserServices");
+        const auto gate = check::BuildGate(report, local, true, &log);
+        CHECK(gate.Off(Dep::GameMods) && gate.Reason(Dep::GameMods).find("同组 Ugc") != std::string::npos);
+        CHECK(std::any_of(log.begin(), log.end(), [](const check::PolicyLine& l) {
+            return l.level == 2 && l.text.find("组 Ugc") != std::string::npos && l.text.find("AppliedUgcVector") != std::string::npos;
+        }));
+        local[static_cast<std::size_t>(user)].external = true;
+        results = check::EvaluateGroups(report, local);
+        CHECK(groupOf(results, "Ugc") && groupOf(results, "Ugc")->ok);
+        // 没扫描的 LOADER：DDCore 里 CreateAppSystems 不扫描，状态是失效，但不算组里不成立的成员
+        const int loader = check::FindSig("CreateAppSystems");
+        CHECK(loader >= 0 && !local[static_cast<std::size_t>(loader)].scanned);
+        CHECK(groupOf(results, "FnCreateAppSystems") && groupOf(results, "FnCreateAppSystems")->ok);
+    }
+    // 同一性依据不成立的特征码也让它所在的组不成立
+    {
+        auto report = PassingReport();
+        report.misbound.push_back("ApplyHit");
+        const auto results = check::EvaluateGroups(report, sigs);
+        const auto* g = groupOf(results, "FnApplyHit");
+        CHECK(g && !g->ok && g->triggers.size() == 1 && g->triggers[0] == "ApplyHit");
+        CHECK(check::BuildGate(report, sigs, true, nullptr).TopicOff("hit.post", false, nullptr));  // ProtoApplyHit 的 topic:hit.*
+    }
+    // U1 修复 FE（审核 C 的应修 1）：Listener 组按结构拆开。Query 的表项、Event 基类的时间戳变了只停对应的桥，不再经组里的
+    // 必需项拖下 DDCore（a6bb4da 时的行为）；ListData、Event 表项、Listener<T> 的必需项不成立时照旧整体停用
+    {
+        auto report = PassingReport();
+        SetItem(report, "QueryListenerEntrySize", check::ItemState::Fail);
+        auto results = check::EvaluateGroups(report, sigs);
+        CHECK(groupOf(results, "QueryListenerEntry") && !groupOf(results, "QueryListenerEntry")->ok);
+        CHECK(groupOf(results, "ListenerEntry") && groupOf(results, "ListenerEntry")->ok && groupOf(results, "ListData")->ok);
+        auto gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::EventsQuery) && !gate.Off(Dep::Core) && !gate.Off(Dep::EventsNative));
+        report = PassingReport();
+        SetItem(report, "EventTime", check::ItemState::Fail);
+        gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::EventsNative) && !gate.Off(Dep::Core) && !gate.Off(Dep::EventsQuery));
+        CHECK(gate.TopicOff("native.HeroDeathEvent", false, nullptr));  // 同组的 NativePayloadFields（派生事件负载的读取表）
+        report = PassingReport();
+        SetItem(report, "QueryListenerEntryActive", check::ItemState::Fail);  // Query 表项的字段：同组的大小一起不成立，只停 Query 桥
+        gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::EventsQuery) && !gate.Off(Dep::Core));
+        report = PassingReport();
+        SetItem(report, "ListenerEntrySize", check::ItemState::Fail);  // 必需项
+        CHECK(check::BuildGate(report, sigs, true, nullptr).Off(Dep::Core));
+        // 审核 C 的备注 7：Query 类名表的步长拆成单独的项。可选的 QueryClassNames 失效（依据没法求值）时只停 Query 桥
+        report = PassingReport();
+        SetItem(report, "QueryClassNameStride", check::ItemState::Blocked);
+        gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::EventsQuery) && !gate.Off(Dep::Core) && !gate.Off(Dep::EventsNative));
+        const int stride = check::FindItem("ClassNameStride");
+        CHECK(stride >= 0);
+        for (const auto& ev : check::Evidence()) {
+            if (std::string_view(ev.item) == "ClassNameStride" || std::string_view(ev.item).rfind("ListenerEntry", 0) == 0 ||
+                std::string_view(ev.item) == "ListenerFunction") {
+                // 必需项的依据不再锚在可选的 Query 特征码上（ListenerFunction 锚在可选的 MonsterBlockReturn 上，ADR 0036 的局限）
+                CHECK(std::string_view(ev.sig) != "QueryClassNames" && std::string_view(ev.sig) != "QueryListenerAdd");
+            }
+        }
+        // ListenerObj 组里的 RTTI、伪造虚表（NONE、可选）不会让组不成立；能让它不成立的只有必需的 ListenerPriority、ListenerFunction
+        const int obj = check::FindGroup("ListenerObj");
+        CHECK(obj >= 0);
+        if (obj >= 0) {
+            for (const auto m : groups[static_cast<std::size_t>(obj)].members) {
+                const int ii = check::FindItem(m);
+                CHECK(ii >= 0);
+                if (ii >= 0) {
+                    const auto& item = check::Items()[static_cast<std::size_t>(ii)];
+                    CHECK(item.check != check::ItemCheck::Runtime || item.need == check::ItemNeed::Required);
+                }
+            }
+        }
+        CHECK(check::FindGroup("Listener") < 0);
+    }
+    // 审核 C 应修 3 的 K2：组里没法求值（Blocked）的成员也要按不成立停用它的依赖，包括只读能力。ActorStruct 组里只有
+    // ActorBuffGroup 依赖 combat.buff_read（只读）：它单独没法求值时只警告，组不成立时要停
+    {
+        auto report = PassingReport();
+        SetItem(report, "ActorBuffGroup", check::ItemState::Blocked);
+        SetItem(report, "HeroId", check::ItemState::Fail);
+        const auto gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::CombatBuffRead) && gate.Reason(Dep::CombatBuffRead).find("同组 ActorStruct") != std::string::npos);
+        const auto results = check::EvaluateGroups(report, sigs);
+        const auto* g = groupOf(results, "ActorStruct");
+        CHECK(g && g->triggers.size() == 2);  // HeroId（不成立）、ActorBuffGroup（没法求值）都是触发的成员
+    }
+    // 审核 C 应修 3 的 K3、K4：组里自己成立的特征码。BuildGate 按它的 DD_DEPS 停用（原因里写着这条特征码），game::Resolve 不给
+    // 它地址（check::UsableSignatures，dd_layout_compare 的 withheld 用同一个函数）。现在的清单里组里特征码的依赖词和同组 NONE 项
+    // 的相同，只看「停没停」分不出来，所以按原因核对
+    {
+        auto report = PassingReport();
+        auto local = sigs;
+        const int user = check::FindSig("UserServices");
+        const int ugc = check::FindSig("AppliedUgcVector");
+        const int hero = check::FindSig("HeroVtable");
+        CHECK(user >= 0 && ugc >= 0 && hero >= 0);
+        local[static_cast<std::size_t>(user)].scanned = true;
+        local[static_cast<std::size_t>(user)].problem = "命中 0 次";
+        local[static_cast<std::size_t>(ugc)].scanned = true;
+        local[static_cast<std::size_t>(ugc)].ok = true;
+        local[static_cast<std::size_t>(hero)].ok = true;
+        report.groups = check::EvaluateGroups(report, local);
+        const auto gate = check::BuildGate(report, local, true, nullptr);
+        CHECK(gate.Off(Dep::GameMods) && gate.Reason(Dep::GameMods).find("特征码 AppliedUgcVector") != std::string::npos);
+        auto uses = check::UsableSignatures(report, local);
+        CHECK(uses.size() == check::Signatures().size());
+        const auto& withheld = uses[static_cast<std::size_t>(ugc)];
+        CHECK(!withheld.usable && withheld.withheld && withheld.problem.find("同组 Ugc") != std::string::npos);
+        CHECK(!uses[static_cast<std::size_t>(user)].usable && !uses[static_cast<std::size_t>(user)].withheld &&
+            uses[static_cast<std::size_t>(user)].problem == "命中 0 次");
+        CHECK(uses[static_cast<std::size_t>(hero)].usable && !uses[static_cast<std::size_t>(hero)].withheld);
+        // 同一性依据不成立的特征码也扣下
+        report.misbound.push_back("HeroVtable");
+        report.groups = check::EvaluateGroups(report, local);
+        uses = check::UsableSignatures(report, local);
+        CHECK(!uses[static_cast<std::size_t>(hero)].usable && uses[static_cast<std::size_t>(hero)].withheld &&
+            uses[static_cast<std::size_t>(hero)].problem.find("同一性") != std::string::npos);
+        // 组都成立时成立的特征码都给地址
+        local[static_cast<std::size_t>(user)].ok = true;
+        auto passing = PassingReport();
+        passing.groups = check::EvaluateGroups(passing, local);
+        uses = check::UsableSignatures(passing, local);
+        CHECK(uses[static_cast<std::size_t>(ugc)].usable && uses[static_cast<std::size_t>(user)].usable &&
+            uses[static_cast<std::size_t>(hero)].usable);
+    }
+    // 审核 C 的应修 2：组规则在未知版本上的路径。组不成立时，未知版本的停用开关同样覆盖组里全部成员的依赖（读也停、主题整条停），
+    // 在已知版本的基础上只多停「不能核对」的写能力
+    {
+        auto report = PassingReport();
+        SetItem(report, "InstDuration", check::ItemState::Fail);
+        const auto known = check::BuildGate(report, sigs, true, nullptr);
+        std::vector<check::PolicyLine> log;
+        const auto unknown = check::BuildGate(report, sigs, false, &log);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(Dep::Count); ++i) {
+            const auto dep = static_cast<Dep>(i);
+            CHECK(!known.Off(dep) || unknown.Off(dep));  // 已知版本停的，未知版本都停
+        }
+        CHECK(unknown.Off(Dep::CombatBuffRead) && unknown.Off(Dep::CombatEffectGet) && unknown.Off(Dep::CombatSkill));  // 只读能力也停
+        CHECK(unknown.TopicOff("buff.add", false, nullptr));  // 主题整条停用（不是只停「写」）
+        CHECK(unknown.Reason(Dep::CombatBuffRead).find("同组 BuffInstance") != std::string::npos);
+        CHECK(std::any_of(log.begin(), log.end(), [](const check::PolicyLine& l) {
+            return l.level == 2 && l.text.find("组 BuffInstance") != std::string::npos;
+        }));
+        // 不成立的组在未知版本上同样扣下组里成立的特征码
+        auto local = sigs;
+        const int copy = check::FindSig("BuffInstanceCopy");
+        CHECK(copy >= 0);
+        local[static_cast<std::size_t>(copy)].ok = true;
+        report.misbound.clear();
+        report.groups = check::EvaluateGroups(report, local);
+        const auto uses = check::UsableSignatures(report, local);
+        CHECK(uses[static_cast<std::size_t>(copy)].usable);  // FnBuffInstanceCopy 组成立：不受 BuffInstance 组影响
+        // 候选模式：停用开关和已知版本完全相同，只有说明不同
+        std::vector<check::PolicyLine> candLog;
+        const auto cand = check::BuildGate(PassingReport(), sigs, true, &candLog, true);
+        CHECK(!cand.Any());
+        CHECK(std::any_of(candLog.begin(), candLog.end(), [](const check::PolicyLine& l) { return l.text.find("候选版本") != std::string::npos; }));
+        const auto candFail = check::BuildGate(report, sigs, true, nullptr, true);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(Dep::Count); ++i) {
+            CHECK(candFail.Off(static_cast<Dep>(i)) == known.Off(static_cast<Dep>(i)));
+        }
+    }
+    // 未知版本、依据全部成立：组规则不额外停用（停用的只是不能核对的写能力，和没有组规则时相同）
+    {
+        const auto withGroups = check::BuildGate(PassingReport(), sigs, false, nullptr);
+        CHECK(!withGroups.Off(Dep::CombatBuffRead) && !withGroups.Off(Dep::GameActor) && !withGroups.Off(Dep::Core));
+    }
+}
+
 void TestPolicy()
 {
     using check::Dep;
@@ -3124,14 +3376,32 @@ void TestPolicy()
         };
         CHECK(logged("ProtoUpdateStateInternal") && logged("ProtoCreateAppSystems"));
     }
-    // 运行时依据不成立：依赖它的读写能力和主题全部停用，别的不受影响
+    // 运行时依据不成立（不在任何组里的项）：依赖它的读写能力全部停用，别的不受影响
+    {
+        auto report = PassingReport();
+        SetItem(report, "MapNodeLeft", check::ItemState::Fail);
+        const auto gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::CombatBuffRead) && gate.Off(Dep::CombatEffectGet) && gate.Off(Dep::CombatBuffAdd));
+        CHECK(!gate.Off(Dep::Core) && !gate.Off(Dep::GameActor) && !gate.Off(Dep::CombatRule) && !gate.Off(Dep::Persist));
+        CHECK(!gate.Reason(Dep::CombatBuffRead).empty());
+    }
+    // 组规则（U1 修复 FD，审核 B 的阻断 2）：HeroId 不成立，Actor 结构整组按不成立处理，组里别的项依赖的能力和主题一起停用
+    // （读写都停），组外的不受影响
     {
         auto report = PassingReport();
         SetItem(report, "HeroId", check::ItemState::Fail);
-        const auto gate = check::BuildGate(report, sigs, true, nullptr);
-        CHECK(gate.Off(Dep::GameActor) && !gate.Off(Dep::Core) && !gate.Off(Dep::CombatBuffAdd));
-        CHECK(gate.TopicOff("buff.tick", false, nullptr) && !gate.TopicOff("damage.pre", true, nullptr));
-        CHECK(!gate.Reason(Dep::GameActor).empty());
+        std::vector<check::PolicyLine> log;
+        const auto gate = check::BuildGate(report, sigs, true, &log);
+        CHECK(gate.Off(Dep::GameActor) && !gate.Off(Dep::Core));
+        CHECK(gate.Off(Dep::CombatBuffAdd) && gate.Off(Dep::CombatBuffRead) && gate.Off(Dep::CombatSkill) && gate.Off(Dep::GameActorInfo));
+        CHECK(gate.TopicOff("buff.tick", false, nullptr) && gate.TopicOff("damage.pre", false, nullptr) &&
+            gate.TopicOff("stress.post", false, nullptr));
+        CHECK(!gate.Off(Dep::Persist) && !gate.Off(Dep::CombatRule) && !gate.Off(Dep::EventsNative) && !gate.Off(Dep::GameMods));
+        CHECK(!gate.TopicOff("battle.round.start", true, nullptr) && !gate.TopicOff("hit.pre", true, nullptr));
+        CHECK(gate.Reason(Dep::CombatBuffAdd).find("同组 ActorStruct") != std::string::npos);
+        CHECK(std::any_of(log.begin(), log.end(), [](const check::PolicyLine& l) {
+            return l.level == 2 && l.text.find("组 ActorStruct") != std::string::npos && l.text.find("HeroId") != std::string::npos;
+        }));
     }
     // 必需项不成立或没法求值：DDCore 整体停用（ADR 0006）
     {
@@ -3143,23 +3413,36 @@ void TestPolicy()
         const auto gate = check::BuildGate(report, sigs, true, nullptr);
         CHECK(gate.Off(Dep::Core) && gate.Off(Dep::EventsNative));
     }
-    // 只读能力的项没法求值：警告、不停用；写能力的停用
+    // 只读能力的项没法求值（不在任何组里的项）：警告、不停用；写能力的停用
     {
         auto report = PassingReport();
-        SetItem(report, "RaidHeroes", check::ItemState::Blocked);  // game.actor_list（只读）
-        CHECK(!check::BuildGate(report, sigs, true, nullptr).Off(Dep::GameActorList));
+        SetItem(report, "MapNodeLeft", check::ItemState::Blocked);  // buff_read、effect_get 只读；buff_add 等是写
+        auto gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(!gate.Off(Dep::CombatBuffRead) && !gate.Off(Dep::CombatEffectGet));
+        CHECK(gate.Off(Dep::CombatBuffAdd) && gate.Off(Dep::CombatBuffDefine) && gate.Off(Dep::CombatEffectApply));
         report = PassingReport();
-        SetItem(report, "ActorStress", check::ItemState::Blocked);  // game.actor_info（调用 ActorMaxStat，写）、topic:stress.*、topic:effect.*
-        const auto gate = check::BuildGate(report, sigs, true, nullptr);
-        CHECK(gate.Off(Dep::GameActorInfo) && gate.TopicOff("stress.pre", true, nullptr) && gate.TopicOff("stress.post", true, nullptr));
-        CHECK(!gate.TopicOff("stress.post", false, nullptr));  // 规则只停「写」的主题：不装 hook 的只读主题不受影响
+        SetItem(report, "DamageEpsilonBits", check::ItemState::Blocked);  // topic:damage.final
+        gate = check::BuildGate(report, sigs, true, nullptr);
+        // 不能核对的项只停「写」的主题：第二个参数是 events::GatedAsWrite 的结果，按只读查询时不受影响
+        CHECK(gate.TopicOff("damage.final", true, nullptr) && !gate.TopicOff("damage.final", false, nullptr));
     }
-    // 槽位 36 的依据（U1 修复 FA，审核 A 的 S2）不成立：stress.* 整条停用，读写都停
+    // 组里的项没法求值：组规则把它当作不成立（U1 修复 FD），整组停用，读也停
+    {
+        auto report = PassingReport();
+        SetItem(report, "RaidHeroes", check::ItemState::Blocked);  // game.actor_list（只读），RaidBattle 组
+        const auto gate = check::BuildGate(report, sigs, true, nullptr);
+        CHECK(gate.Off(Dep::GameActorList) && gate.Off(Dep::GameBattle) && gate.Off(Dep::GameActor) && gate.Off(Dep::Pvp));
+        CHECK(gate.TopicOff("battle.round.end", false, nullptr));
+    }
+    // 槽位 36 的依据（U1 修复 FA，审核 A 的 S2）不成立：stress.* 整条停用，读写都停；同组（ActorVtableSlots）的 heal.*、
+    // damage.* 也停（U1 修复 FD），组外的 battle.* 不停
     {
         auto report = PassingReport();
         SetItem(report, "VtSlotStress", check::ItemState::Fail);
         const auto gate = check::BuildGate(report, sigs, true, nullptr);
-        CHECK(gate.TopicOff("stress.post", false, nullptr) && gate.TopicOff("stress.pre", true, nullptr) && !gate.TopicOff("heal.post", true, nullptr));
+        CHECK(gate.TopicOff("stress.post", false, nullptr) && gate.TopicOff("stress.pre", true, nullptr));
+        CHECK(gate.TopicOff("heal.post", false, nullptr) && gate.TopicOff("damage.final", false, nullptr) && gate.Off(Dep::CombatBuffRemove));
+        CHECK(!gate.TopicOff("battle.turn.start", true, nullptr) && !gate.Off(Dep::GameActor));
     }
     // 特征码的同一性依据不成立：按它的依赖表停用
     {
@@ -3193,19 +3476,297 @@ void TestHubGate()
     CHECK(hub.Subscribe(1, "query.Test", &NoopCb, nullptr, 0, DD_EVENT_SCOPE_PLUGIN, &reason) == 0);
 }
 
+// 内置主题的「写」归类（审核 B 备注 1）：事件系统、combat、persist 的主题按 DDCore 的顺序建好（地址全空：不装 hook、不碰游戏，
+// 原生事件类型 0 个），断言背后装内联 hook 或改虚表槽的主题（语义 hook 主题、app.*、buff.*、campaign.save）都是 hooked、按
+// events::GatedAsWrite 算「写」，只靠 listener 列表注册的映射主题不是；再按未知版本的停用开关查一遍（和 DDCore 的
+// ApplyTopicGate 同一个判断）。原来 TestPolicy 里 writes 是写死的，把 AddSemantic 的 hooked 改成 false 时一项都不失败
+void TestBuiltinTopicClass()
+{
+    ddc::game::Addresses addr{};
+    static const int kNoEventTypes = 0;
+    static const char kNoClassNames[0x80] = {};
+    addr.eventTypeCount = &kNoEventTypes;
+    addr.eventClassNames = kNoClassNames;
+    ddc::hook::Engine hooks;
+    const auto quiet = [](int, const std::string&) {};
+
+    ddc::events::SystemDeps systemDeps;
+    systemDeps.addr = &addr;
+    systemDeps.hooks = &hooks;
+    systemDeps.mainThread = GetCurrentThreadId();
+    systemDeps.exe = GetModuleHandleW(nullptr);
+    systemDeps.invoke = [](DDEventFn, DDEvent*, void*, std::uint32_t) { return true; };
+    systemDeps.log = quiet;
+    auto system = std::make_unique<ddc::events::System>(std::move(systemDeps));
+    ddc::combat::CombatDeps combatDeps;
+    combatDeps.addr = &addr;
+    combatDeps.events = system.get();
+    combatDeps.mainThread = GetCurrentThreadId();
+    combatDeps.log = quiet;
+    auto combat = std::make_unique<ddc::combat::Combat>(std::move(combatDeps));
+    ddc::persist::PersistDeps persistDeps;
+    persistDeps.addr = &addr;
+    persistDeps.events = system.get();
+    persistDeps.hooks = &hooks;
+    persistDeps.combat = combat.get();
+    persistDeps.mainThread = GetCurrentThreadId();
+    persistDeps.log = quiet;
+    auto persist = std::make_unique<ddc::persist::Persist>(std::move(persistDeps));
+
+    auto& hub = system->hub();
+    const char* const kHooked[] = { "damage.pre", "damage.post", "effect.pre", "effect.post", "skill.pre", "skill.post", "hit.pre",
+        "hit.post", "battle.round.start", "battle.round.end", "battle.turn.start", "battle.turn.end", "stress.pre", "stress.post",
+        "heal.pre", "heal.post", "damage.final", "app.tick", "app.state", "campaign.load", "campaign.unload", "buff.add",
+        "buff.remove", "buff.tick", "campaign.save" };
+    for (const char* name : kHooked) {
+        const auto* topic = hub.Find(name);
+        CHECK(topic != nullptr);
+        if (topic) {
+            CHECK(topic->hooked && ddc::events::GatedAsWrite(*topic));
+            if (!topic->hooked) {
+                std::printf("  主题 %s 背后装 hook 或改虚表槽，应当是 hooked\n", name);
+            }
+        }
+    }
+    std::size_t hooked = 0, mapped = 0, query = 0;
+    for (const auto* topic : hub.Topics()) {
+        if (topic->hooked) {
+            ++hooked;
+        } else if (topic->kind == ddc::events::TopicKind::Semantic) {
+            ++mapped;  // 映射来的语义主题：只读、不装 hook（注册归 events.native 管）
+            CHECK(!topic->writable && !topic->cancellable && !ddc::events::GatedAsWrite(*topic));
+        } else if (topic->kind == ddc::events::TopicKind::Query) {
+            ++query;  // Query 主题：回调能写回结果，按 writable 算「写」
+            CHECK(ddc::events::GatedAsWrite(*topic));
+        }
+    }
+    CHECK(hooked == std::size(kHooked));  // 没有多出来的 hooked 主题
+    CHECK(mapped >= 5 && query >= 5);
+    const auto* mappedTopic = hub.Find("actor.deathsdoor");
+    CHECK(mappedTopic && !mappedTopic->hooked && mappedTopic->kind == ddc::events::TopicKind::Semantic);
+
+    // 未知版本、依据全部成立：hook 主题里只读的那些（不可写、不可取消）照样按「写」停用，映射主题照常
+    std::vector<check::SigResult> sigs(check::Signatures().size());
+    const auto gate = check::BuildGate(PassingReport(), sigs, false, nullptr);
+    for (const char* name : { "stress.post", "heal.post", "damage.post", "hit.post", "skill.pre", "skill.post", "effect.post",
+             "battle.round.start", "battle.turn.end", "buff.add", "buff.tick", "damage.final" }) {
+        const auto* topic = hub.Find(name);
+        CHECK(topic && gate.TopicOff(topic->name, ddc::events::GatedAsWrite(*topic), nullptr));
+    }
+    CHECK(mappedTopic && !gate.TopicOff(mappedTopic->name, ddc::events::GatedAsWrite(*mappedTopic), nullptr));
+
+    persist.reset();
+    combat.reset();
+    system.reset();
+}
+
+// 候选版本（U1 修复 FE，审核 C 的阻断 1；ADR 0036「候选版本」）：开关的三个条件、测试目录的判断、结构化核对记录的格式和去重
+std::vector<std::string> g_candLines;
+void CandSink(const std::string& line)
+{
+    g_candLines.push_back(line);
+}
+const char* CandScene()
+{
+    return "menu";
+}
+
+void TestCandidate()
+{
+    using ddc::game::CandidateInput;
+    using ddc::game::DecideCandidate;
+    using ddc::game::IsTestRigExe;
+    const std::wstring rig = L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon_Dev\\_windows\\win64\\Darkest.exe";
+    const std::wstring real = L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon\\_windows\\win64\\Darkest.exe";
+    std::string why;
+    CHECK(IsTestRigExe(rig, &why));
+    CHECK(IsTestRigExe(L"\\\\?\\" + rig, &why));  // GetFinalPathNameByHandleW 的前缀
+    CHECK(IsTestRigExe(L"E:\\SteamLibrary\\steamapps\\common\\darkestdungeon_u1-fe\\_windowsnosteam\\win64\\darkest.exe", &why));
+    CHECK(!IsTestRigExe(real, &why) && why.find("DarkestDungeon") != std::string::npos);  // 真实安装
+    CHECK(!IsTestRigExe(L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon_\\_windows\\win64\\Darkest.exe", &why));
+    CHECK(!IsTestRigExe(L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon_Dev.\\_windows\\win64\\Darkest.exe", &why));
+    CHECK(!IsTestRigExe(L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon_Dev\\..\\DarkestDungeon\\_windows\\win64\\Darkest.exe", &why));
+    CHECK(!IsTestRigExe(L"D:\\Games\\DarkestDungeon_Dev\\_windows\\win64\\Darkest.exe", &why));  // 不在 steamapps\common 下
+    CHECK(!IsTestRigExe(L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon_Dev\\win64\\Darkest.exe", &why));
+    CHECK(!IsTestRigExe(L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon_Dev\\_windows\\win64\\Other.exe", &why));
+    CHECK(!IsTestRigExe(L"\\\\?\\UNC\\server\\steamapps\\common\\DarkestDungeon_Dev\\_windows\\win64\\Darkest.exe", &why));
+
+    const std::string sha = "0123456789abcdef0123456789abcdef01234567";
+    const auto base = [&] {
+        CandidateInput in;
+        in.envSet = true;
+        in.envValue = sha;
+        in.exeSha1 = sha;
+        in.exePath = rig;
+        in.finalExePath = L"\\\\?\\" + rig;
+        in.candidateLabel = "steam_new";
+        return in;
+    };
+    // 三个条件都满足
+    auto d = DecideCandidate(base());
+    CHECK(d.active && d.label == "steam_new" && d.ignored.empty() && d.record.find("DD_CANDIDATE_BUILD") != std::string::npos);
+    {
+        auto in = base();
+        in.envValue = "0123456789ABCDEF0123456789ABCDEF01234567";  // 不区分大小写
+        CHECK(DecideCandidate(in).active);
+    }
+    // 没设开关：不生效、不警告
+    {
+        auto in = base();
+        in.envSet = false;
+        d = DecideCandidate(in);
+        CHECK(!d.active && d.ignored.empty());
+    }
+    // 条件 1：值不是这个 exe 的 SHA1
+    {
+        auto in = base();
+        in.envValue = "1";
+        d = DecideCandidate(in);
+        CHECK(!d.active && d.ignored.size() == 1 && d.ignored[0].find("SHA1") != std::string::npos && d.label.empty());
+    }
+    // 条件 2：真实安装、实际路径经联接到了真实安装、取不到实际路径
+    {
+        auto in = base();
+        in.exePath = real;
+        in.finalExePath = real;
+        CHECK(!DecideCandidate(in).active);
+        in = base();
+        in.finalExePath = real;
+        d = DecideCandidate(in);
+        CHECK(!d.active && d.ignored.size() == 1 && d.ignored[0].find("实际路径") != std::string::npos);
+        in = base();
+        in.finalExePath.clear();
+        CHECK(!DecideCandidate(in).active);
+    }
+    // 条件 3：构建里没有候选记录；已知版本不带 ASSUME_UNKNOWN 时开关没有意义；带 ASSUME_UNKNOWN 时已知版本的记录当作候选记录
+    {
+        auto in = base();
+        in.candidateLabel = nullptr;
+        d = DecideCandidate(in);
+        CHECK(!d.active && d.ignored.size() == 1 && d.ignored[0].find("DD_CANDIDATE_BUILD") != std::string::npos);
+        in.knownLabel = "steam";
+        d = DecideCandidate(in);
+        CHECK(!d.active && d.ignored[0].find("已知版本") != std::string::npos);
+        in.assumeUnknown = true;
+        d = DecideCandidate(in);
+        CHECK(d.active && d.label == "steam" && d.record.find("DD_LAYOUT_ASSUME_UNKNOWN") != std::string::npos);
+        in.exePath = real;  // 测试开关也不放宽测试目录的条件
+        CHECK(!DecideCandidate(in).active);
+    }
+    // 三个都不满足：每个一条原因
+    {
+        CandidateInput in;
+        in.envSet = true;
+        in.envValue = "x";
+        in.exeSha1 = sha;
+        in.exePath = real;
+        CHECK(DecideCandidate(in).ignored.size() == 3);
+    }
+    // 构建里的候选记录：仓库的清单里没有（已发布的清单里不应有这一行）
+    CHECK(ddc::game::CandidateLabel(sha) == nullptr && ddc::game::CandidateLabel("9db2d73b89aa034e2055df65a139403e18df641f") == nullptr);
+    CHECK(ddc::game::BuildLabel("9db2d73b89aa034e2055df65a139403e18df641f") != nullptr);
+
+    // 结构化核对记录：格式、转义、去重（pass 只写第一次，fail 每项最多 3 条），没有 Configure 时什么都不写
+    namespace cand = ddc::cand;
+    cand::ResetForTest();
+    g_candLines.clear();
+    cand::Record("ProtoListenerAdd", "x", "y", true);
+    CHECK(!cand::Active() && g_candLines.empty());
+    cand::Configure(cand::Identity{ "20261125-120000-1", sha, "ab12", "steam_new" }, &CandSink, &CandScene);
+    CHECK(cand::Active());
+    cand::Record("ProtoListenerAdd", "listener_add_appends", "表项 1 -> 2，\"引号\"\\反斜杠\n换行", true);
+    cand::Record("ProtoListenerAdd", "listener_add_appends", "第二次", true);
+    for (int i = 0; i < 5; ++i) {
+        cand::Record("ProtoQueryListenerAdd", "listener_add_appends", "fail", false);
+    }
+    cand::Record("NoSuchItem", "c", "o", true);
+    CHECK(g_candLines.size() == 5);
+    if (g_candLines.size() == 5) {
+        const std::string& first = g_candLines[0];
+        CHECK(first.rfind("LAYOUT-RECORD {\"v\":1,\"run\":\"20261125-120000-1\",\"exe_sha1\":\"" + sha + "\",\"manifest_sha256\":\"ab12\","
+                          "\"mode\":\"candidate\",\"label\":\"steam_new\",\"source\":\"DDCore\",\"scene\":\"menu\",\"item\":\"ProtoListenerAdd\","
+                          "\"value\":2,\"check\":\"listener_add_appends\",",
+                  0) == 0);
+        CHECK(first.find("\\\"引号\\\"\\\\反斜杠\\u000a换行") != std::string::npos && first.find("\"verdict\":\"pass\"}") != std::string::npos);
+        CHECK(g_candLines[1].find("\"verdict\":\"fail\"") != std::string::npos && g_candLines[3].find("ProtoQueryListenerAdd") != std::string::npos);
+        CHECK(g_candLines[4].find("\"item\":\"NoSuchItem\",\"value\":null") != std::string::npos);
+    }
+    const std::int64_t value = 0x20;
+    CHECK(cand::Format(cand::Identity{}, "probe_layout", "town", "EffectApplyResultSize", &value, "c", "o", false).find("\"value\":32,") !=
+        std::string::npos);
+    cand::ResetForTest();
+    CHECK(!cand::Active());
+
+    // 填充检查（EffectApplyResultSize 的哨兵和填充，combat.cpp 的 G_ApplyEffect）
+    std::uint8_t buffer[64];
+    std::memset(buffer, 0xA5, sizeof(buffer));
+    CHECK(ddc::combat::WrittenExtent(buffer, sizeof(buffer), 0xA5) == 0);
+    std::memset(buffer, 0, 0x20);  // ApplyEffect 把 0x20 字节的结果对象清零
+    CHECK(ddc::combat::WrittenExtent(buffer, sizeof(buffer), 0xA5) == 0x20);
+    buffer[0x20] = 1;  // 审核 C 的 result_tail_flag：结尾加的 bool 不清零、在返回前写 1
+    CHECK(ddc::combat::WrittenExtent(buffer, sizeof(buffer), 0xA5) == 0x21);
+}
+
 void Run()
 {
     TestImageAndScan();
     TestManifestTables();
     TestPolicy();
+    TestGroups();
     TestHubGate();
+    TestBuiltinTopicClass();
+    TestCandidate();
 }
 
 }  // namespace layoutchecktest
 
+// ---------------------------------------------------------------- DLL 启用配置
+// 新订阅的 DLL 不在 cfg 里，必须默认不加载；显式 1 才启用（GUI 勾选后写入）。
+static void TestDllConfig()
+{
+    wchar_t tempDir[MAX_PATH] = {};
+    CHECK(GetTempPathW(MAX_PATH, tempDir) != 0);
+    const std::wstring path = std::wstring(tempDir) + L"dd_config_test_" +
+        std::to_wstring(GetCurrentProcessId()) + L".cfg";
+
+    {
+        FILE* file = nullptr;
+        CHECK(_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") == 0);
+        if (file) {
+            fwprintf(file, L"1|D:/Games/Mods/Alpha.dll\r\n");
+            fwprintf(file, L"0|D:\\Games\\Mods\\Beta\\Beta.dll\r\n");
+            fwprintf(file, L"bad line without separator\r\n");
+            fclose(file);
+        }
+    }
+
+    dd::common::DllConfig config;
+    std::size_t count = 0;
+    CHECK(dd::common::LoadDllConfig(path, config, &count));
+    CHECK(count == 2);
+
+    bool listed = true;
+    CHECK(dd::common::DllConfigEnabled(config, L"D:\\Games\\Mods\\Alpha.dll", listed));
+    CHECK(listed);
+    CHECK(dd::common::DllConfigEnabled(config, L"d:/games/mods/ALPHA.DLL", listed));
+    CHECK(listed);
+    CHECK(!dd::common::DllConfigEnabled(config, L"D:\\Games\\Mods\\Beta\\beta.dll", listed));
+    CHECK(listed);  // 显式禁用也是一条规则
+    CHECK(!dd::common::DllConfigEnabled(config, L"D:\\Games\\Mods\\NewMod.dll", listed));
+    CHECK(!listed); // 新 DLL：默认不加载
+
+    CHECK(_wremove(path.c_str()) == 0);
+    CHECK(!dd::common::LoadDllConfig(path, config, &count));
+    CHECK(config.empty() && count == 0);
+    CHECK(!dd::common::DllConfigEnabled(config, L"D:\\Games\\Mods\\Alpha.dll", listed));
+    CHECK(!listed);
+}
+
 int main(int argc, char** argv)
 {
     SetConsoleOutputCP(CP_UTF8);
+    std::printf("== DLL 启用配置\n");
+    TestDllConfig();
     std::printf("== 依赖排序\n");
     TestDeps();
     std::printf("== ABI 协商\n");

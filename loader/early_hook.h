@@ -10,6 +10,7 @@
 
 #include "../common/boot_abi.h"
 #include "../common/pattern.h"
+#include "near_alloc.h"
 
 #include <cstdint>
 #include <cstring>
@@ -61,26 +62,7 @@ static dd::common::CoreAppSystemsCreatedFn g_coreAfter = nullptr;
 
 // ---- 跳板 ----
 
-static std::uint8_t* AllocNear(std::uintptr_t target, std::size_t size) {
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const std::uintptr_t gran = si.dwAllocationGranularity;
-    const std::uintptr_t floor = target > 0x7FFF0000 ? target - 0x7FFF0000 : gran;
-    const std::uintptr_t ceil = target + 0x7FFF0000;
-    for (int direction = 0; direction < 2; ++direction) {
-        std::uintptr_t p = (target & ~(gran - 1)) + (direction ? gran : 0);
-        while (p > floor && p < ceil) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) &&
-                mbi.State == MEM_FREE && mbi.RegionSize >= size) {
-                void* block = VirtualAlloc(reinterpret_cast<void*>(p), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-                if (block) return static_cast<std::uint8_t*>(block);
-            }
-            p += direction ? gran : (std::uintptr_t)0 - gran;
-        }
-    }
-    return nullptr;
-}
+using dd_loader::AllocNear;
 
 extern "C" void* __fastcall DDEarly_CreateAppSystemsDetour(void* a1);
 

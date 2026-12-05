@@ -835,8 +835,22 @@ Raises the per-class resolve level cap above the vanilla 6 (1~20). Level, XP, sk
 * live thresholds loaded: 8 entries, last=60 表示阈值表已是 8 项；如果仍是 7 entries, last=48，说明 roster.variables.json 没被替换。
   live thresholds loaded: 8 entries, last=60 means the table has 8 entries; 7 entries, last=48 means roster.variables.json was not replaced.
 
-* xp capped at class limit: class=xxx 748 -> 60 表示满级后经验已经收回上限。
-  xp capped at class limit: class=xxx 748 -> 60 means excess XP was pulled back at max level.
+* cap hit: class=xxx xp=60 cap=7 level=7.00 表示达到该职业上限，经验由游戏原生 clamp 封在阈值表末项。
+  cap hit: class=xxx xp=60 cap=7 level=7.00 means the class cap was reached; XP is held at the last
+  threshold by the game's native clamp.
+
+* 7 级英雄进地牢/开门时闪退、Windows 事件日志显示 0xC0000005、错误模块 Darkest.exe、偏移 4D6501：
+  这是游戏按等级过滤遭遇/掉落表时的空数组越界 bug（原版 entry 上限是 6 级）。本版本在入口 detour
+  临时把查询等级压到 6，并先探测候选数；候选为空时换用有候选的类别/hash，实在没有则返回静态零 entry，
+  不让原函数取 `entries[-1]`。日志需出现 `loot level-filter +4D642A (writeback=true)` 和
+  `loot select +4D6340 (detour=true)`；`loot select fallback` 表示触发了兜底。
+  若仍崩，把事件日志和这些行一起反馈。
+  Level-7 heroes crashing on entering a dungeon, with 0xC0000005 in Darkest.exe at 4D6501: a vanilla
+  empty-array bug when filtering encounter/loot tables by level (entries cap at level 6). The entry
+  detour clamps the query level to 6 and pre-checks candidates; if none match, it swaps in a
+  category/hash that has candidates, or returns a static zero entry. The log should show
+  `loot level-filter +4D642A (writeback=true)` and `loot select +4D6340 (detour=true)`;
+  `loot select fallback` means the fallback was used. Send event details with these log lines if it crashes.
 
 * 面板显示 6 但日志里 level=7：先看阈值表项数（第三条），再确认名册底图 res<N> 是否存在。
   Panel shows 6 while the log says level=7: check the table length first (third item), then whether the roster frame res<N> exists.

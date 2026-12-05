@@ -13,7 +13,9 @@
 //   need   REQUIRED 失效时 DDCore 整体停用（依赖表里必须有 core）；OPT 只停用依赖它的服务和主题
 //   check  RUNTIME 至少有一条 DD_EVIDENCE，运行时可以核对（也可以另有 DD_OFFLINE，verify 一并求值）
 //          OFFLINE 只有 DD_OFFLINE（只能离线核对），运行时按不能核对处理
-//          NONE    没有静态依据，必须有 DD_UNVERIFIED 写明怎么核实（自检、探针、人工）
+//          NONE    没有静态依据，必须有 DD_UNVERIFIED 写明怎么核实（自检、探针、人工）。U1 修复 FE：更新后在测试目录里按候选版本
+//                  运行，DDCore、test_events、probe_layout 对这些项写结构化核对记录（LAYOUT-RECORD，ADR 0036「候选版本」），
+//                  每一项的检查见 tools/ddupdate/records.py 的 COVERAGE
 //   deps   依赖表：这一项失效时受影响的服务和主题，空格分隔。词汇：
 //            core             DDCore 整体（ADR 0006 的必需项）       loader         加载器的早期 hook
 //            events.native    原生事件桥（native.* 和映射的主题）    events.query   Query 桥（query.*）
@@ -62,11 +64,37 @@
 // DD_UNVERIFIED(id, "说明")    check=NONE 的项写明更新后怎么核实
 // DD_NAMES(id, "名字", ...)    TABLE 的名字表，顺序就是游戏里的数值
 // DD_VALUES(id, 值, ...)       TABLE 的整数表，值可以用 SRC_S | SRC_T | SRC_Y（来源标志，等于 DD_SOURCE_F_*）
-// DD_GROUP(组名, "说明", 成员, ...)（U1 修复 FB，只给 Python 用，C++ 展开成空）
+// DD_GROUP(组名, "说明", 成员, ...)（U1 修复 FB；U1 修复 FD 起 C++ 也展开，见 layout_check.cpp 的 Groups）
 //                              一起变的项编成组（同一张虚表、同一个结构、同一个函数和它的原型），成员是清单项或特征码，
 //                              一个成员可以在几个组里。组里运行时能核对的成员（RUNTIME 项、特征码）变了或失效时，组里没有
 //                              运行时依据的成员（NONE、OFFLINE 项）在 verify 里列进「同组有变化」、在 repair 里报需要人工、
-//                              accept 时要逐项确认（审核 A 的 S4）。组要同时有这两类成员，清单检查会查。组在文件末尾
+//                              accept 时要逐项确认（审核 A 的 S4）。组在文件末尾
+//                              U1 修复 FC（审核 B 的阻断 2）：组也是运行时的单位，组里有一项的运行时依据不成立（或特征码失效），
+//                              整组按不成立处理、停用全组依赖的能力；verify 给出同样的组级结论。组要有运行时能核对的成员
+// DD_STRUCT(结构名, 大小项, "说明"[, 基类结构])（U1 修复 FC，只给 Python 用，C++ 展开成空）
+//                              一个结构，或者命中位置后面一段固定的代码布局。大小项是 SIZE 清单项，没有登记时写 NONE；派生类写上
+//                              基类结构，基类的字段一起查
+// DD_FIELDS(结构名, 宽度, 字段, ...)（同上）
+//                              OFFSET 清单项属于哪个结构、占几个字节。宽度是整数，或者宽度项（SIZE 清单项，例如 InstScalarSize）的
+//                              名字；没有登记宽度的子对象写 1（只查起点不和别的字段重合）。verify 查同一结构里字段 [偏移, 偏移+宽度)
+//                              不重叠、不超出大小项，重叠算失效（两个字段换序、修复工具把两个字段修到同一个偏移时报出来，审核 B 的
+//                              阻断 2）。字段里有 RUNTIME 项的结构，字段要在同一个组里；组里有运行时核对的偏移时，组里每个 OFFSET
+//                              项都要登记。U1 修复 FF（审核 C 备注 1）：宽度可以写成 A * B、A + B（先乘后加，A、B 是整数或 SIZE、
+//                              COUNT、OFFSET 清单项），数组写「个数 * 元素大小」，内嵌的子对象写 DDCore 读到的最远字段之后（例如
+//                              HeroId + ActorIdSize），这是子对象大小的下界；全是 NONE、OFFLINE 字段的结构（事件和 Query 的负载、技能
+//                              对象）不编组也可以登记
+// DD_FUNC(id, 特征码或 RUNTIME 项, ...)（U1 修复 FF，只给 Python 用，C++ 展开成空）
+//                              accept 的反汇编复核只认清单把这一项关联到的函数里的指令（审核 C 的阻断 1）。关联的函数是：这一项自己的
+//                              依据所在的函数和起点函数、这一项所在的组里特征码和 RUNTIME 项的这些函数，再加上这里点名的（特征码是它
+//                              的函数，RUNTIME 项是它的依据所在的函数）。不在组里、又没有 DD_FUNC 的 NONE 项不能用反汇编复核
+// DD_ATTEST(id, "理由")（同上）
+//                              允许 accept 时人工声明这一项（确认机制的最后一种方式，只给 NONE 项），理由写为什么候选运行和反汇编复核
+//                              都确认不了、为什么可以接受人工核实。accept 的输出和确认记录单独列出人工声明的项。U1 修复 FF 的标记是
+//                              提案，用户审定（docs/08-handoff.md 的待定事项），删掉一行就收回
+// DD_POSITIONAL(id, "说明")（同上）
+//                              RUNTIME 项的运行时依据只按位置匹配（例如逐字段复制里按次序取一条），不绑定这个字段的语义：两个
+//                              同形状的相邻字段换序时依据照样成立、值是错的。同组有变化时它和 NONE、OFFLINE 项一样升级（verify
+//                              列进「同组有变化」，repair 报需要人工或者在修复后要求确认，accept 要求逐项确认）
 //
 // ---- 约定（用上面的格式登记，不是新的格式）----
 // 原型项 Proto<函数>：COUNT，值是 C++ 声明并转发（hook 的 detour）或传入（调用游戏函数）的参数个数，说明里写全原型；
@@ -74,6 +102,10 @@
 //   依据成立都不代表参数没变，运行时核对不了，一律 NONE。按 ADR 0036 装 hook、调用游戏函数算「写」，依赖表写用到它的能力
 //   和主题，未知版本上它们停用。
 // 宽度项 <结构><种类>Size：SIZE，值是字节数，C++ 按这个宽度读写的字段写在说明里（代码里有 static_assert）。
+// 依据的锚（U1 修复 FC，审核 B 的阻断 3，清单检查 tools/ddupdate/align.tail_anchor）：读取位置所在的指令后面，模式里至少还要有
+//   一条完整的指令（第一个字节不是通配）；要读的指令处在一串形状相同的指令里（逐字段复制、整段清零）时，模式要写到这一串结束，
+//   再带上后面第一条形状不同的指令。补的锚只要形状：位移、rip 相对位移、分支 rel 写成 ??，立即数照写。修复工具重新生成的模式
+//   照同样的规则
 //
 // 新增或修改后运行 python -B DD.ModLoader/tools/dd_update.py verify（Steam 版和离线版都要全部通过），
 // 再 xmake build dd_core_tests 跑一遍（tests/unit/test_main.cpp 里有旧值的对照断言，改值时同步改那里）。
@@ -99,6 +131,21 @@
 #ifndef DD_GROUP
 #define DD_GROUP(id, ...)
 #endif
+#ifndef DD_STRUCT
+#define DD_STRUCT(id, ...)
+#endif
+#ifndef DD_FIELDS
+#define DD_FIELDS(id, ...)
+#endif
+#ifndef DD_POSITIONAL
+#define DD_POSITIONAL(id, text)
+#endif
+#ifndef DD_FUNC
+#define DD_FUNC(id, ...)
+#endif
+#ifndef DD_ATTEST
+#define DD_ATTEST(id, text)
+#endif
 
 // ============================================================================
 // 特征码的同一性依据（id 是特征码）：虚表确实是 Hero / Monster 的
@@ -115,7 +162,7 @@ DD_LAYOUT(RosterAlt, OFFSET, 0x728, OPT, RUNTIME, "game.actor")
 DD_EVIDENCE(RosterAlt, NONE, NOSIG, 0, TEXT, 0, "E8 ?? ?? ?? ?? 48 8D A8 ?? ?? ?? ?? EB ?? E8 ?? ?? ?? ?? 48 8B E8 4C 8B 65 ?? 4C 2B 65 ??", 8, U32, 1, NONE, 0)
 // Roster::System::m_HeroEntries，vector<Roster::Entry*>（同一处读 +0x28 / +0x20）
 DD_LAYOUT(RosterHeroes, OFFSET, 0x20, OPT, RUNTIME, "game.actor")
-DD_EVIDENCE(RosterHeroes, NONE, NOSIG, 0, TEXT, 0, "E8 ?? ?? ?? ?? 48 8D A8 ?? ?? ?? ?? EB ?? E8 ?? ?? ?? ?? 48 8B E8 4C 8B 65 ?? 4C 2B 65 ??", 29, U8, 1, NONE, 0)
+DD_EVIDENCE(RosterHeroes, NONE, NOSIG, 0, TEXT, 0, "E8 ?? ?? ?? ?? 48 8D A8 ?? ?? ?? ?? EB ?? E8 ?? ?? ?? ?? 48 8B E8 4C 8B 65 ?? 4C 2B 65 ?? 49 C1 FC 03", 29, U8, 1, NONE, 0)
 DD_EVIDENCE(RosterHeroes, NONE, NOSIG, 0, TEXT, 0, "E8 ?? ?? ?? ?? 48 8D A8 ?? ?? ?? ?? EB ?? E8 ?? ?? ?? ?? 48 8B E8 4C 8B 65 ?? 4C 2B 65 ??", 25, U8, 1, NONE, 8)
 // Roster::Entry 内嵌的 Hero
 DD_LAYOUT(EntryHero, OFFSET, 0x08, OPT, NONE, "game.actor")
@@ -149,7 +196,7 @@ DD_LAYOUT(BattleState, OFFSET, 0x288, OPT, OFFLINE, "game.battle game.actor")
 DD_OFFLINE(BattleState, battle_create_order)
 DD_LAYOUT(BattleGuidCounter, OFFSET, 0x2D4, OPT, RUNTIME, "game.battle game.actor")
 // AddMonsterToBattle：mov rdi,[Raid::Current]; inc dword ptr [rdi+0x4B6C]（Raid+Battle+计数，这一处唯一）
-DD_EVIDENCE(BattleGuidCounter, NONE, NOSIG, 0, TEXT, 0, "48 8B 3D ?? ?? ?? ?? FF 87 ?? ?? ?? ?? 80 3D", 9, U32, 1, RaidBattle, 0)
+DD_EVIDENCE(BattleGuidCounter, NONE, NOSIG, 0, TEXT, 0, "48 8B 3D ?? ?? ?? ?? FF 87 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00", 9, U32, 1, RaidBattle, 0)
 DD_EVIDENCE(BattleGuidCounter, NONE, NOSIG, 0, TEXT, 0, "48 8B 3D ?? ?? ?? ?? FF 87 ?? ?? ?? ?? 80 3D", 3, REL32, 0, RaidCurrent, 0)
 DD_OFFLINE(BattleGuidCounter, battle_create_order)
 DD_LAYOUT(BattleStateNone, ENUM, 0, OPT, NONE, "game.battle")
@@ -157,7 +204,7 @@ DD_UNVERIFIED(BattleStateNone, "Battle::Create 置 bs_create（1）之前、撤�
 // 当前生命、压力（float）。Hero 槽位 40（HP == 0，在死门上）、43（HP < 0 或已死）读生命
 DD_LAYOUT(ActorHp, OFFSET, 0x10A8, OPT, RUNTIME, "game.actor_info topic:damage.* topic:heal.* topic:effect.*")
 DD_EVIDENCE(ActorHp, HeroVtable, VSLOT, 40, ENTRY, 0, "F3 0F 10 89 ?? ?? ?? ?? 0F 57 C0 0F 2E C8", 4, U32, 1, NONE, 0)
-DD_EVIDENCE(ActorHp, HeroVtable, VSLOT, 43, ENTRY, 0, "0F 57 C0 0F 2F 81 ?? ?? ?? ?? 77", 6, U32, 1, NONE, 0)
+DD_EVIDENCE(ActorHp, HeroVtable, VSLOT, 43, ENTRY, 0, "0F 57 C0 0F 2F 81 ?? ?? ?? ?? 77 ??", 6, U32, 1, NONE, 0)
 DD_LAYOUT(ActorStress, OFFSET, 0x12FC, OPT, RUNTIME, "game.actor_info topic:stress.* topic:effect.*")
 DD_EVIDENCE(ActorStress, HeroVtable, VSLOT, 37, FUNC, 0, "F3 0F 10 8B ?? ?? ?? ?? F3 0F 5C C8", 4, U32, 1, NONE, 0)
 DD_OFFLINE(ActorStress, hero_stress_slot)
@@ -166,7 +213,7 @@ DD_LAYOUT(ActorMaxHpStat, OFFSET, 0x768, OPT, RUNTIME, "game.actor_info")
 DD_EVIDENCE(ActorMaxHpStat, HeroVtable, VSLOT, 50, FUNC, 0, "48 8D 8B ?? ?? ?? ?? 41 B0 01 8B 93 ?? ?? ?? ?? E8", 3, U32, 1, NONE, 0)
 DD_OFFLINE(ActorMaxHpStat, maxstat_calls)
 DD_LAYOUT(ActorMaxHpMask, OFFSET, 0x790, OPT, RUNTIME, "game.actor_info")
-DD_EVIDENCE(ActorMaxHpMask, HeroVtable, VSLOT, 50, FUNC, 0, "48 8D 8B ?? ?? ?? ?? 41 B0 01 8B 93 ?? ?? ?? ?? E8", 12, U32, 1, NONE, 0)
+DD_EVIDENCE(ActorMaxHpMask, HeroVtable, VSLOT, 50, FUNC, 0, "48 8D 8B ?? ?? ?? ?? 41 B0 01 8B 93 ?? ?? ?? ?? E8 ?? ?? ?? ??", 12, U32, 1, NONE, 0)
 DD_OFFLINE(ActorMaxHpMask, maxstat_calls)
 // ActorClass+8：职业 id，char[0x40]（hero_class_name_%s、str_monstername_%s 的参数）
 DD_LAYOUT(ClassId, OFFSET, 0x08, OPT, OFFLINE, "game.actor_info")
@@ -187,19 +234,19 @@ DD_UNVERIFIED(ActorIdSize, "HeroId、MonsterGuid 按 uint32 读（槽位 5 的 g
 // ============================================================================
 // Actor 的 Buff::Group（vector<GroupEntry> 的 first/last/end）和下一个组 guid（Group+0x18）
 DD_LAYOUT(ActorBuffGroup, OFFSET, 0x460, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_remove topic:buff.*")
-DD_EVIDENCE(ActorBuffGroup, HeroVtable, VSLOT, 13, FUNC, 0, "48 81 C1 ?? ?? ?? ??", 3, U32, 1, NONE, 0)
+DD_EVIDENCE(ActorBuffGroup, HeroVtable, VSLOT, 13, FUNC, 0, "48 81 C1 ?? ?? ?? ?? E8 ?? ?? ?? ??", 3, U32, 1, NONE, 0)
 DD_LAYOUT(ActorNextGuid, OFFSET, 0x478, OPT, RUNTIME, "combat.buff_add")
-DD_EVIDENCE(ActorNextGuid, HeroVtable, VSLOT, 13, FUNC, 0, "44 8B B9 ?? ?? ?? ??", 3, U32, 1, NONE, 0)
+DD_EVIDENCE(ActorNextGuid, HeroVtable, VSLOT, 13, FUNC, 0, "44 8B B9 ?? ?? ?? ?? 4D 8B F0", 3, U32, 1, NONE, 0)
 // GroupEntry：+0 组 guid，+8 Instance；Instance 0x410 字节
 DD_LAYOUT(BuffEntryGuid, OFFSET, 0x00, OPT, NONE, "combat.buff_read combat.buff_remove topic:buff.*")
 DD_UNVERIFIED(BuffEntryGuid, "GroupEntry 的 +0 是组 guid（uint32），+8 是 Instance（BuffEntryInstance 有依据）；偏移 0 没有位移可读。buff_list、按 guid 的 buff_remove 谓词、buff.* 的 guid 字段读它，test_combat 运行核对")
 DD_LAYOUT(BuffEntrySize, SIZE, 0x418, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_remove topic:buff.*")
-DD_EVIDENCE(BuffEntrySize, BuffGroupErase, TARGET, 0, FUNC, 0, "49 8D B0 ?? ?? ?? ??", 3, U32, 1, NONE, 0)
+DD_EVIDENCE(BuffEntrySize, BuffGroupErase, TARGET, 0, FUNC, 0, "49 8D B0 ?? ?? ?? ?? 49 3B F7", 3, U32, 1, NONE, 0)
 DD_LAYOUT(BuffEntryInstance, OFFSET, 0x08, OPT, RUNTIME, "combat.buff_read combat.buff_remove topic:buff.*")
 DD_EVIDENCE(BuffEntryInstance, BuffDurationUpkeep, TARGET, 0, FUNC, 0, "89 43 ?? 48 81 C3 18 04 00 00", 2, U8, 1, InstDuration, 0)
 DD_LAYOUT(BuffInstanceSize, SIZE, 0x410, OPT, RUNTIME, "combat.buff_add")
-DD_EVIDENCE(BuffInstanceSize, BuffGroupErase, TARGET, 0, FUNC, 0, "49 8D B0 ?? ?? ?? ??", 3, U32, 1, BuffEntryInstance, 0)
-DD_EVIDENCE(BuffInstanceSize, BuffLibraryIndex, TARGET, 0, FUNC, 0, "33 D2 41 B8 ?? ?? ?? ?? 48 8D 4F", 4, U32, 1, NONE, 0)
+DD_EVIDENCE(BuffInstanceSize, BuffGroupErase, TARGET, 0, FUNC, 0, "49 8D B0 ?? ?? ?? ?? 49 3B F7", 3, U32, 1, BuffEntryInstance, 0)
+DD_EVIDENCE(BuffInstanceSize, BuffLibraryIndex, TARGET, 0, FUNC, 0, "33 D2 41 B8 ?? ?? ?? ?? 48 8D 4F ??", 4, U32, 1, NONE, 0)
 DD_EVIDENCE(BuffInstanceSize, BuffLibraryIndex, TARGET, 0, FUNC, 0, "B9 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B F8", 1, U32, 1, MapNodeValue, 0)
 DD_OFFLINE(BuffInstanceSize, instance_copy_fields)
 // Buff::Instance 的字段。复制构造（BuffInstanceCopy，482480）从 +0 起逐字段复制到 +0x151，形状相同的复制连成一串
@@ -219,12 +266,12 @@ DD_EVIDENCE(InstSubHash, BuffInstanceCopy, TARGET, 0, FUNC, 0, "8B 42 ?? 89 41 ?
 DD_LAYOUT(InstAmount, OFFSET, 0x48, OPT, RUNTIME, "combat.buff_read combat.buff_define topic:buff.*")
 DD_EVIDENCE(InstAmount, BuffInstanceCopy, TARGET, 0, FUNC, 0, "8B 42 ?? 89 41 ?? 8B 42 4C 89 41 4C 8B 42 50 89 41 50 8B 42 54 89 41 54 8B 42 58 89 41 58 8B 42 5C 89 41 5C 0F B6 42 60 88 41 60", 2, U8, 1, NONE, 0)
 DD_LAYOUT(InstDuration, OFFSET, 0x4C, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define topic:buff.*")
-DD_EVIDENCE(InstDuration, BuffInstanceCtor, TARGET, 0, FUNC, 0, "C7 41 ?? FF FF FF FF", 2, U8, 1, NONE, 0)
+DD_EVIDENCE(InstDuration, BuffInstanceCtor, TARGET, 0, FUNC, 0, "C7 41 ?? FF FF FF FF 48 C7 41 ?? 09 00 00 00", 2, U8, 1, NONE, 0)
 DD_EVIDENCE(InstDuration, BuffDurationUpkeep, TARGET, 0, FUNC, 0, "89 43 ?? 48 81 C3 18 04 00 00", 2, U8, 1, BuffEntryInstance, 0)
 DD_OFFLINE(InstDuration, instance_ctor_defaults)
 DD_LAYOUT(InstDurationType, OFFSET, 0x50, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define topic:buff.*")
-DD_EVIDENCE(InstDurationType, BuffInstanceCtor, TARGET, 0, FUNC, 0, "48 C7 41 ?? 09 00 00 00", 3, U8, 1, NONE, 0)
-DD_EVIDENCE(InstDurationType, BuffDurationUpkeep, TARGET, 0, FUNC, 0, "44 39 73 ??", 3, U8, 1, BuffEntryInstance, 0)
+DD_EVIDENCE(InstDurationType, BuffInstanceCtor, TARGET, 0, FUNC, 0, "48 C7 41 ?? 09 00 00 00 89 79 ??", 3, U8, 1, NONE, 0)
+DD_EVIDENCE(InstDurationType, BuffDurationUpkeep, TARGET, 0, FUNC, 0, "44 39 73 ?? 75 ??", 3, U8, 1, BuffEntryInstance, 0)
 DD_OFFLINE(InstDurationType, instance_ctor_defaults)
 DD_LAYOUT(InstSource, OFFSET, 0x54, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_remove combat.buff_define topic:buff.*")
 DD_EVIDENCE(InstSource, BuffInstanceCopy, TARGET, 0, FUNC, 0, "8B 42 ?? 89 41 ?? 8B 42 58 89 41 58 8B 42 5C 89 41 5C 0F B6 42 60 88 41 60", 2, U8, 1, NONE, 0)
@@ -233,7 +280,7 @@ DD_EVIDENCE(InstSourceData, BuffInstanceCopy, TARGET, 0, FUNC, 0, "8B 42 ?? 89 4
 DD_LAYOUT(InstRule, OFFSET, 0x5C, OPT, RUNTIME, "combat.buff_read combat.buff_define combat.rule topic:buff.*")
 DD_EVIDENCE(InstRule, BuffRuleActive, TARGET, 0, FUNC, 0, "41 8B 47 ?? 83 C0 FA", 3, U8, 1, NONE, 0)
 DD_LAYOUT(InstFalseRule, OFFSET, 0x60, OPT, RUNTIME, "combat.buff_read combat.buff_define combat.rule")
-DD_EVIDENCE(InstFalseRule, BuffRuleActive, TARGET, 0, FUNC, 0, "41 80 7F ?? 00", 3, U8, 1, NONE, 0)
+DD_EVIDENCE(InstFalseRule, BuffRuleActive, TARGET, 0, FUNC, 0, "41 80 7F ?? 00 74 ??", 3, U8, 1, NONE, 0)
 DD_LAYOUT(InstId, OFFSET, 0x61, OPT, RUNTIME, "combat.buff_read combat.buff_define combat.rule topic:buff.*")
 DD_EVIDENCE(InstId, BuffInstanceCopy, TARGET, 0, FUNC, 0, "0F 10 42 ?? 0F 11 41 ?? 0F 10 4A 71 0F 11 49 71 0F 10 82 81 00 00 00 0F 11 81 81 00 00 00 0F 10 8A 91 00 00 00 0F 11 89 91 00 00 00 8B 82 A4 00 00 00 89 81 A4 00 00 00", 3, U8, 1, NONE, 0)
 DD_LAYOUT(InstIdHash, OFFSET, 0xA4, OPT, RUNTIME, "combat.buff_define combat.buff_remove")
@@ -253,23 +300,23 @@ DD_EVIDENCE(InstRuleHash, BuffRuleActive, TARGET, 0, FUNC, 0, "41 8B 87 ?? ?? ??
 // +0x158 的 25 个 vector<char[64]>（附加效果），+0x3B0 的 vector<char[64]>（规则清除列表）；析构时
 // EhVectorDtor(+0x158, 0x18, 0x19, VectorDtor64b) 和 VectorDtor64(+0x3B0)
 DD_LAYOUT(InstAdditional, OFFSET, 0x158, OPT, RUNTIME, "combat.buff_add")
-DD_EVIDENCE(InstAdditional, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 81 C2 ?? ?? ?? ?? 48 81 C1 ?? ?? ?? ??", 3, U32, 1, NONE, 0)
-DD_EVIDENCE(InstAdditional, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 81 C2 ?? ?? ?? ?? 48 81 C1 ?? ?? ?? ??", 10, U32, 1, NONE, 0)
+DD_EVIDENCE(InstAdditional, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 81 C2 ?? ?? ?? ?? 48 81 C1 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ??", 3, U32, 1, NONE, 0)
+DD_EVIDENCE(InstAdditional, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 81 C2 ?? ?? ?? ?? 48 81 C1 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ??", 10, U32, 1, NONE, 0)
 DD_OFFLINE(InstAdditional, instance_copy_fields)
 DD_LAYOUT(InstAdditionalCount, COUNT, 25, OPT, RUNTIME, "combat.buff_add")
-DD_EVIDENCE(InstAdditionalCount, BuffGroupErase, TARGET, 0, FUNC, 0, "BA ?? ?? ?? ?? 41 B8 ?? ?? ?? ??", 7, U32, 1, NONE, 0)
+DD_EVIDENCE(InstAdditionalCount, BuffGroupErase, TARGET, 0, FUNC, 0, "BA ?? ?? ?? ?? 41 B8 ?? ?? ?? ?? E8 ?? ?? ?? ??", 7, U32, 1, NONE, 0)
 DD_LAYOUT(InstClearOnRule, OFFSET, 0x3B0, OPT, RUNTIME, "combat.buff_add")
-DD_EVIDENCE(InstClearOnRule, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 8D 93 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ??", 3, U32, 1, NONE, 0)
-DD_EVIDENCE(InstClearOnRule, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 8D 93 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ??", 10, U32, 1, NONE, 0)
+DD_EVIDENCE(InstClearOnRule, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 8D 93 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ??", 3, U32, 1, NONE, 0)
+DD_EVIDENCE(InstClearOnRule, BuffInstanceCopy, TARGET, 0, FUNC, 0, "48 8D 93 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ??", 10, U32, 1, NONE, 0)
 DD_OFFLINE(InstClearOnRule, instance_copy_fields)
 // Buff::Library：+0 普通 map，+0x10 联机（备用名册）的 map
 DD_LAYOUT(LibraryAltMap, OFFSET, 0x10, OPT, NONE, "combat.buff_read combat.buff_add combat.buff_define")
 DD_UNVERIFIED(LibraryAltMap, "查 Buff 的函数在 App+0x54B（AltRosterFlag）为 1 时用 Buff::Library+0x10 的联机 map（knowledge/dd1/combat.md 的「Buff」，P4-0D 探针）")
 // 虚表槽位：13 AddBuff（Instance 复制进组、返回组 guid），14 按谓词删除（std::function<bool(GroupEntry const&)>）
 DD_LAYOUT(SlotAddBuff, SLOT, 13, OPT, RUNTIME, "combat.buff_add")
-DD_EVIDENCE(SlotAddBuff, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "44 8B B9 ?? ?? ?? ??", 3, U32, 0, ActorNextGuid, 0)
+DD_EVIDENCE(SlotAddBuff, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "44 8B B9 ?? ?? ?? ?? 4D 8B F0", 3, U32, 0, ActorNextGuid, 0)
 DD_LAYOUT(SlotRemoveBuffs, SLOT, 14, OPT, RUNTIME, "combat.buff_remove topic:buff.remove")
-DD_EVIDENCE(SlotRemoveBuffs, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "48 81 C1 ?? ?? ?? ??", 3, U32, 0, ActorBuffGroup, 0)
+DD_EVIDENCE(SlotRemoveBuffs, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "48 81 C1 ?? ?? ?? ?? 49 8D 53 ??", 3, U32, 0, ActorBuffGroup, 0)
 // 规则类型的数值来自 EnumRule 的名字表（actorStatus、is_actor_status），不单独登记
 
 // 宽度（U1 修复 FA）：combat 按固定宽度读写 Instance 和 GroupEntry（G_FillDefinition、ReadEntry、谓词）
@@ -311,16 +358,16 @@ DD_EVIDENCE(MapNodeLeft, BuffLibraryIndex, TARGET, 0, FUNC, 0, "BE 01 00 00 00 4
 DD_LAYOUT(MapNodeParent, OFFSET, 0x08, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define combat.effect_get combat.effect_apply combat.effect_define")
 DD_EVIDENCE(MapNodeParent, BuffLibraryIndex, TARGET, 0, FUNC, 0, "4C 8B 39 49 8B 47 ?? 49 8B CF 80 78 ?? 00", 6, U8, 1, NONE, 0)
 DD_LAYOUT(MapNodeRight, OFFSET, 0x10, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define combat.effect_get combat.effect_apply combat.effect_define")
-DD_EVIDENCE(MapNodeRight, BuffLibraryIndex, TARGET, 0, FUNC, 0, "33 F6 48 8B 40 ?? EB", 5, U8, 1, NONE, 0)
+DD_EVIDENCE(MapNodeRight, BuffLibraryIndex, TARGET, 0, FUNC, 0, "33 F6 48 8B 40 ?? EB ??", 5, U8, 1, NONE, 0)
 DD_LAYOUT(MapNodeIsNil, OFFSET, 0x19, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define combat.effect_get combat.effect_apply combat.effect_define")
-DD_EVIDENCE(MapNodeIsNil, BuffLibraryIndex, TARGET, 0, FUNC, 0, "4C 8B 39 49 8B 47 ?? 49 8B CF 80 78 ?? 00", 12, U8, 1, NONE, 0)
+DD_EVIDENCE(MapNodeIsNil, BuffLibraryIndex, TARGET, 0, FUNC, 0, "4C 8B 39 49 8B 47 ?? 49 8B CF 80 78 ?? 00 75 ??", 12, U8, 1, NONE, 0)
 DD_LAYOUT(MapNodeKey, OFFSET, 0x20, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define combat.effect_get combat.effect_apply combat.effect_define")
-DD_EVIDENCE(MapNodeKey, BuffLibraryIndex, TARGET, 0, FUNC, 0, "44 39 40 ?? 73", 3, U8, 1, NONE, 0)
+DD_EVIDENCE(MapNodeKey, BuffLibraryIndex, TARGET, 0, FUNC, 0, "44 39 40 ?? 73 ??", 3, U8, 1, NONE, 0)
 DD_LAYOUT(MapNodeValue, OFFSET, 0x28, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define combat.effect_get combat.effect_apply combat.effect_define")
 DD_EVIDENCE(MapNodeValue, BuffLibraryIndex, TARGET, 0, FUNC, 0, "48 8D 41 ?? 48 83 C4 58", 3, U8, 1, NONE, 0)
 // std::vector：first/last/end 三个指针，0x18 字节
 DD_LAYOUT(StdVectorSize, SIZE, 0x18, OPT, RUNTIME, "combat.buff_add combat.skill")
-DD_EVIDENCE(StdVectorSize, BuffGroupErase, TARGET, 0, FUNC, 0, "BA ?? ?? ?? ?? 41 B8 ?? ?? ?? ??", 1, U32, 1, NONE, 0)
+DD_EVIDENCE(StdVectorSize, BuffGroupErase, TARGET, 0, FUNC, 0, "BA ?? ?? ?? ?? 41 B8 ?? ?? ?? ?? E8 ?? ?? ?? ??", 1, U32, 1, NONE, 0)
 DD_LAYOUT(StdVectorFirst, OFFSET, 0x00, OPT, NONE, "topic:skill.* combat.buff_read combat.buff_add combat.buff_remove combat.effect_apply game.actor game.actor_list game.mods")
 DD_UNVERIFIED(StdVectorFirst, "MSVC std::vector 的 first 在 +0（偏移 0 没有位移可读），DDCore 读 vector 的地方（skill.* 的目标、actor 的 buff 表、名册和战斗的 actor 列表、Mod 列表、ApplyEffect 结果）都按 first/last/end 的布局（StdVectorSize 有依据）；工具链大版本变化才会变")
 DD_LAYOUT(StdVectorLast, OFFSET, 0x08, OPT, NONE, "topic:skill.*")
@@ -337,7 +384,7 @@ DD_EVIDENCE(StdFunctionSize, HeroVtable, VSLOT, 14, FUNC, 0, "48 8B ?? ?? 48 85 
 DD_LAYOUT(StdFunctionImpl, OFFSET, 0x38, OPT, RUNTIME, "combat.buff_remove events.native events.query")
 DD_EVIDENCE(StdFunctionImpl, HeroVtable, VSLOT, 14, FUNC, 0, "48 8B ?? ?? 48 85 C9 74 ?? 48 8B 01 48 3B ?? 0F 95 C2 FF 50 ??", 3, U8, 1, NONE, 0)
 DD_LAYOUT(StdFuncImplVtableSlots, COUNT, 6, OPT, RUNTIME, "combat.buff_remove events.native events.query")
-DD_EVIDENCE(StdFuncImplVtableSlots, HeroVtable, VSLOT, 14, FUNC, 0, "48 8B ?? ?? 48 85 C9 74 ?? 48 8B 01 48 3B ?? 0F 95 C2 FF 50 ??", 20, U8, 8, NONE, -16)
+DD_EVIDENCE(StdFuncImplVtableSlots, HeroVtable, VSLOT, 14, FUNC, 0, "48 8B ?? ?? 48 85 C9 74 ?? 48 8B 01 48 3B ?? 0F 95 C2 FF 50 ?? 4C 89 7D ??", 20, U8, 8, NONE, -16)
 // 原生事件的派发（ListenerListData::Dispatch，内联在调用点）调用 _Do_call：call [rax+0x10]（槽 2 = 槽数 - 4），见下面 ListenerFunction 的依据
 DD_EVIDENCE(StdFuncImplVtableSlots, MonsterBlockReturn, TARGET, 0, FUNC, 0, "48 8B ?? ?? 48 85 C9 74 ?? 48 8D 85 ?? ?? ?? ?? 48 89 85 ?? ?? ?? ?? 48 8B 01 48 8D 95 ?? ?? ?? ?? FF 50 ?? 83 F8 01", 35, U8, 8, NONE, -32)
 
@@ -377,9 +424,9 @@ DD_EVIDENCE(EffectDotStress, ParseEffectFile, TARGET, 0, FUNC, 0, "4C 8D 86 CC 0
 DD_LAYOUT(EffectDuration, OFFSET, 0x1CC, OPT, OFFLINE, "combat.effect_get")
 DD_OFFLINE(EffectDuration, effect_field_types)
 DD_LAYOUT(EffectOnHit, OFFSET, 0x345, OPT, RUNTIME, "combat.effect_get")
-DD_EVIDENCE(EffectOnHit, ParseEffectFile, TARGET, 0, FUNC, 0, "48 8D 9E ?? ?? ?? ?? 48 89 5C 24 40 4C 8D AE ?? ?? ?? ?? 4C 8D BE ?? ?? ?? ?? ?? ?? ?? ?? 4C 8D B6 ?? ?? ?? ??", 33, U32, 1, NONE, 0)
+DD_EVIDENCE(EffectOnHit, ParseEffectFile, TARGET, 0, FUNC, 0, "48 8D 9E ?? ?? ?? ?? 48 89 5C 24 40 4C 8D AE ?? ?? ?? ?? 4C 8D BE ?? ?? ?? ?? 4C 89 7D ?? 4C 8D B6 ?? ?? ?? ?? 4C 89 75 ?? 4D 8B C6", 33, U32, 1, NONE, 0)
 DD_LAYOUT(EffectOnMiss, OFFSET, 0x346, OPT, RUNTIME, "combat.effect_get")
-DD_EVIDENCE(EffectOnMiss, ParseEffectFile, TARGET, 0, FUNC, 0, "48 8D 9E ?? ?? ?? ?? 48 89 5C 24 40 4C 8D AE ?? ?? ?? ?? 4C 8D BE ?? ?? ?? ?? ?? ?? ?? ?? 4C 8D B6 ?? ?? ?? ??", 22, U32, 1, NONE, 0)
+DD_EVIDENCE(EffectOnMiss, ParseEffectFile, TARGET, 0, FUNC, 0, "48 8D 9E ?? ?? ?? ?? 48 89 5C 24 40 4C 8D AE ?? ?? ?? ?? 4C 8D BE ?? ?? ?? ?? 4C 89 7D ?? 4C 8D B6 ?? ?? ?? ?? 4C 89 75 ??", 22, U32, 1, NONE, 0)
 DD_LAYOUT(EffectApplyOnce, OFFSET, 0x347, OPT, RUNTIME, "combat.effect_get")
 DD_EVIDENCE(EffectApplyOnce, ParseEffectFile, TARGET, 0, FUNC, 0, "48 8D 9E ?? ?? ?? ?? 48 89 5C 24 40 4C 8D AE ?? ?? ?? ?? 4C 8D BE ?? ?? ?? ?? ?? ?? ?? ?? 4C 8D B6 ?? ?? ?? ??", 15, U32, 1, NONE, 0)
 DD_LAYOUT(EffectQueue, OFFSET, 0x348, OPT, RUNTIME, "combat.effect_get")
@@ -396,13 +443,21 @@ DD_LAYOUT(EffectBuffDurationType, OFFSET, 0x430, OPT, OFFLINE, "combat.effect_ge
 DD_OFFLINE(EffectBuffDurationType, effect_misc_fields)
 DD_LAYOUT(EffectReadSize, SIZE, 0x438, OPT, NONE, "combat.effect_get")
 DD_UNVERIFIED(EffectReadSize, "effect_get 一次读出的前缀长度（覆盖到 .buff_duration_type 之后），Effect 对象不小于它；P4-0C 探针和 test_combat 的运行核对")
-// ApplyEffect 的结果对象（0x20 字节，+8 是本次加上的 buff guid 的 vector<uint32>）
+// ApplyEffect 的结果对象（0x20 字节：+0 计数 dword，+8 本次加上的 buff guid 的 vector<uint32>，到 +0x20 结束）。游戏的调用方都把它
+// 放在栈上（lea rcx,[rsp+X]; call ApplyEffect; nop; lea rcx,[rsp+X+8]; call FreeU32Vector），没有 new，栈帧里看不出它的大小。
+// ApplyEffect 开头把整个对象清零：mov [rcx],edx; mov [rcx+8],rdx; mov [rcx+0x10],rdx; mov [rcx+0x18],rdx，紧接着是
+// mov dword ptr [rbp+..],1（函数自己的异常状态，不是结果对象）。
+// U1 修复 FA 把 Guids 的依据收紧成整段清零，但模式结尾停在 +0x18 那条清零上：结果对象在 +8 插入一个指针、清零多一条 +0x20 时
+// 照样唯一命中、读到 +8（审核 B 的阻断 3，DDCore 的 0x20 字节栈缓冲会被写越界）。U1 修复 FC：两条依据都带上清零之后第一条别的
+// 指令（界标），清零多一条或少一条时不成立。Guids 读 +8 那条的位移。两项同组，运行时一项不成立整组停用。
+// U1 修复 FE（审核 C 的阻断 2）：大小项退回 NONE。FC 给它的依据（最后一条清零的位移加 8）只看构造时清零的那一段，结构尾部加一个
+// 没有默认成员初始化的成员时 MSVC 不生成清零，依据照样成立、值还是 0x20，accept 也不再问它，DDCore 的 0x20 字节栈缓冲会被写越界。
+// 现在 DDCore 调 ApplyEffect 时用 kEffectApplyResultBuffer 字节的缓冲加哨兵（combat.cpp 的 G_ApplyEffect），大小算错也不越界；
+// 这一项每次 accept 都要确认：候选模式下 ApplyEffect 的填充和哨兵检查（LAYOUT-RECORD），或者反汇编复核
 DD_LAYOUT(EffectApplyResultSize, SIZE, 0x20, OPT, NONE, "combat.effect_apply")
-DD_UNVERIFIED(EffectApplyResultSize, "ApplyEffect（4CB4D0）的结果对象：+8 起是 vector<uint32>（EffectApplyResultGuids 有依据），整个对象不超过 0x20；P4-0C 探针的运行核对")
+DD_UNVERIFIED(EffectApplyResultSize, "候选模式下 DDCore 的 G_ApplyEffect 把 0x100 字节的缓冲填成 0xA5、末尾放哨兵，调用后看游戏写到的最高字节（填充检查）和哨兵（越界检查），记成 LAYOUT-RECORD（check=apply_result_extent）；或者反汇编复核 ApplyEffect（4CB4D0）的全部出口前写结果对象的指令，最高的写入 +位移+宽度 不超过这个值。调用方都把结果对象放在栈上、没有 new，清零那一段只能当佐证（结尾加的成员可以不清零，审核 C 的阻断 2）")
 DD_LAYOUT(EffectApplyResultGuids, OFFSET, 0x08, OPT, RUNTIME, "combat.effect_apply")
-// ApplyEffect 开头把结果对象清零：mov [rcx],edx; mov [rcx+8],rdx; mov [rcx+0x10],rdx; mov [rcx+0x18],rdx。原来的依据只带后一条的
-// 字面量 0x10，结果对象在 +8 之前插入一个指针时会命中新字段；U1 修复 FA 收紧成整段清零（+0 的 dword 到 vector 的 end）
-DD_EVIDENCE(EffectApplyResultGuids, ApplyEffect, TARGET, 0, FUNC, 0, "89 11 48 89 51 ?? 48 89 51 10 48 89 51 18", 5, U8, 1, NONE, 0)
+DD_EVIDENCE(EffectApplyResultGuids, ApplyEffect, TARGET, 0, FUNC, 0, "89 11 48 89 51 ?? 48 89 51 10 48 89 51 18 C7 45 ?? 01 00 00 00", 5, U8, 1, NONE, 0)
 // 宽度（U1 修复 FA）：effect_get 按固定宽度读 Effect
 DD_LAYOUT(EffectScalarSize, SIZE, 4, OPT, NONE, "combat.effect_get topic:effect.*")
 DD_UNVERIFIED(EffectScalarSize, "effect_get 按 int32 读 target、combat_stat_buff、dot_poison、dot_bleed、dot_burn、dot_stress、duration、buff_duration_type，按 float 读 chance、stress、stun、heal、heal_percent、buff_amount，buff_ids 是 vector<uint32>（按 4 字节元素数个数）。4F02D0 按字段类型调用不同的读取函数，effect_field_types 只核对偏移归哪个读取函数")
@@ -450,7 +505,7 @@ DD_UNVERIFIED(SkillScalarSize, "skill_info 按 int32 读等级（SkillLevel）�
 // ============================================================================
 // Raid::Current+0x52C0：模式名，PvP 是 arena_mp（ADR 0011）
 DD_LAYOUT(RaidPvpName, OFFSET, 0x52C0, OPT, RUNTIME, "pvp")
-DD_EVIDENCE(RaidPvpName, RaidCurrent, HIT, 0, ENTRY, 0, "48 8B 05 ?? ?? ?? ?? 48 8B D9 48 8B 88 ?? ?? ?? ??", 13, U32, 1, NONE, 0)
+DD_EVIDENCE(RaidPvpName, RaidCurrent, HIT, 0, ENTRY, 0, "48 8B 05 ?? ?? ?? ?? 48 8B D9 48 8B 88 ?? ?? ?? ?? 48 85 C9", 13, U32, 1, NONE, 0)
 
 // 四张枚举表：顺序就是游戏里的数值（stat_type、source、duration_type、rule_type），静态初始化里 strcpy_s 填的表。
 // 游戏里来源名带前缀 bsrc_，这里不带
@@ -607,7 +662,7 @@ DD_EVIDENCE(VtSlotHeal, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "48 8D 8B ?? ?? ?? 
 // 上一条在伤害（槽位 50）里也有，槽位 50、51 互换时照样成立。治疗（483C70）取最大生命之后 hp += min(治疗量, 最大生命 - hp)：
 //   call ActorMaxStat; subss xmm0,xmm2; movaps xmm7,xmm8; minss xmm7,xmm0; addss xmm2,xmm7; movss [rbx+0x10A8],xmm2
 // 伤害里没有这一串（U1 修复 FA，审核 A 的 S2），读写回生命的位移
-DD_EVIDENCE(VtSlotHeal, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "E8 ?? ?? ?? ?? F3 0F 5C C2 41 0F 28 F8 F3 0F 5D F8 F3 0F 58 D7 F3 0F 11 93 ?? ?? ?? ??", 25, U32, 0, ActorHp, 0)
+DD_EVIDENCE(VtSlotHeal, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "E8 ?? ?? ?? ?? F3 0F 5C C2 41 0F 28 F8 F3 0F 5D F8 F3 0F 58 D7 F3 0F 11 93 ?? ?? ?? ?? 48 8B BC 24 ?? ?? ?? ??", 25, U32, 0, ActorHp, 0)
 DD_LAYOUT(VtSlotDeathsDoor, SLOT, 40, OPT, RUNTIME, "topic:damage.final")
 DD_EVIDENCE(VtSlotDeathsDoor, HeroVtable, VSLOT_VALUE, 0, ENTRY, 0, "F3 0F 10 89 ?? ?? ?? ?? 0F 57 C0 0F 2E C8 7A ?? 75", 0, NONE, 0, NONE, 0)
 DD_LAYOUT(VtSlotDead, SLOT, 43, OPT, RUNTIME, "topic:damage.final")
@@ -615,7 +670,7 @@ DD_EVIDENCE(VtSlotDead, HeroVtable, VSLOT_VALUE, 0, ENTRY, 0, "0F 57 C0 0F 2F 81
 // 怪物受伤（5FC3E0）在 480400 返回假之后：[[Monster+0x1468]+0xF97]（MonsterClass 的 .can_be_damaged_directly）为 0 且
 // 伤害类型在免疫表里时不扣血；表从 MonsterBlockReturn 命中位置 +52 的 lea 位移解出（+56 是下一条指令），只有 20 种伤害类型有意义
 DD_LAYOUT(MonsterClassCanBeDamagedDirectly, OFFSET, 0xF97, OPT, RUNTIME, "topic:damage.final")
-DD_EVIDENCE(MonsterClassCanBeDamagedDirectly, MonsterBlockReturn, HIT, 0, WINDOW, 64, "48 8B 87 ?? ?? ?? ?? 80 B8 ?? ?? ?? ?? 00 75", 9, U32, 1, NONE, 0)
+DD_EVIDENCE(MonsterClassCanBeDamagedDirectly, MonsterBlockReturn, HIT, 0, WINDOW, 64, "48 8B 87 ?? ?? ?? ?? 80 B8 ?? ?? ?? ?? 00 75 ??", 9, U32, 1, NONE, 0)
 DD_LAYOUT(MonsterBlockImmuneLeaDisp, OFFSET, 52, OPT, RUNTIME, "topic:damage.final")
 DD_EVIDENCE(MonsterBlockImmuneLeaDisp, MonsterBlockReturn, HIT_VALUE, -3, ENTRY, 0, "48 8D 0D ?? ?? ?? ?? 80 3C 08 00", 0, NONE, 0, NONE, 0)
 DD_LAYOUT(MonsterBlockImmuneLeaNext, OFFSET, 56, OPT, RUNTIME, "topic:damage.final")
@@ -624,26 +679,26 @@ DD_LAYOUT(MonsterImmuneTypeCount, COUNT, 20, OPT, OFFLINE, "topic:damage.final")
 DD_OFFLINE(MonsterImmuneTypeCount, monster_immune_table)
 // 4836A0 扣血前和最终伤害比较的阈值（0xEE61E0 处的 float 1e-6，这里是位模式）
 DD_LAYOUT(DamageEpsilonBits, CONST, 0x358637BD, OPT, RUNTIME, "topic:damage.final")
-DD_EVIDENCE(DamageEpsilonBits, HeroVtable, VSLOT, 50, FUNC, 0, "45 32 ED 0F 2F 3D ?? ?? ?? ?? 0F 86", 6, DEREF_U32, 1, NONE, 0)
+DD_EVIDENCE(DamageEpsilonBits, HeroVtable, VSLOT, 50, FUNC, 0, "45 32 ED 0F 2F 3D ?? ?? ?? ?? 0F 86 ?? ?? ?? ??", 6, DEREF_U32, 1, NONE, 0)
 // Battle 的回合数（int）
 DD_LAYOUT(BattleRound, OFFSET, 0xA8, OPT, RUNTIME, "topic:battle.round.*")
-DD_EVIDENCE(BattleRound, BattleAdvanceRound, TARGET, 0, FUNC, 0, "FF 83 ?? ?? ?? ??", 2, U32, 1, NONE, 0)
+DD_EVIDENCE(BattleRound, BattleAdvanceRound, TARGET, 0, FUNC, 0, "FF 83 ?? ?? ?? ?? 33 ED", 2, U32, 1, NONE, 0)
 // 命中结算（ApplyHit / ApplyMiss）的参数：攻击数据 +0x20 执行者、+0x28 技能；目标数据 +0 目标、+8 伤害（float）、
 // +0x10 是否命中、+0x11 是否暴击
 DD_LAYOUT(AttackPerformer, OFFSET, 0x20, OPT, RUNTIME, "topic:hit.*")
-DD_EVIDENCE(AttackPerformer, ApplyHit, TARGET, 0, FUNC, 0, "4C 8B 62 ?? 4C 89 64 24", 3, U8, 1, NONE, 0)
-DD_EVIDENCE(AttackPerformer, ApplyMiss, TARGET, 0, FUNC, 0, "48 8B 6A ?? 49 8B 18", 3, U8, 1, NONE, 0)
+DD_EVIDENCE(AttackPerformer, ApplyHit, TARGET, 0, FUNC, 0, "4C 8B 62 ?? 4C 89 64 24 ?? 49 8B 30 41 80 78 ?? 00", 3, U8, 1, NONE, 0)
+DD_EVIDENCE(AttackPerformer, ApplyMiss, TARGET, 0, FUNC, 0, "48 8B 6A ?? 49 8B 18 45 33 C0", 3, U8, 1, NONE, 0)
 DD_LAYOUT(AttackSkill, OFFSET, 0x28, OPT, RUNTIME, "topic:hit.*")
-DD_EVIDENCE(AttackSkill, ApplyHit, TARGET, 0, FUNC, 0, "49 8B 46 ??", 3, U8, 1, NONE, 0)
+DD_EVIDENCE(AttackSkill, ApplyHit, TARGET, 0, FUNC, 0, "49 8B 46 ?? 4C 8B A0 ?? ?? ?? ?? 4C 8B A8 ?? ?? ?? ?? 4D 3B E5", 3, U8, 1, NONE, 0)
 DD_LAYOUT(TargetActor, OFFSET, 0x00, OPT, RUNTIME, "topic:hit.*")
 DD_EVIDENCE(TargetActor, ApplyHit, TARGET, 0, FUNC, 0, "4C 89 64 24 ?? 49 8B 30 41 80 78", 0, NONE, 0, NONE, 0)
 DD_EVIDENCE(TargetActor, ApplyMiss, TARGET, 0, FUNC, 0, "48 8B 6A 20 49 8B 18", 0, NONE, 0, NONE, 0)
 DD_LAYOUT(TargetDamage, OFFSET, 0x08, OPT, RUNTIME, "topic:hit.*")
-DD_EVIDENCE(TargetDamage, ApplyHit, TARGET, 0, FUNC, 0, "F3 0F 10 57 ??", 4, U8, 1, NONE, 0)
+DD_EVIDENCE(TargetDamage, ApplyHit, TARGET, 0, FUNC, 0, "F3 0F 10 57 ?? 48 8B CE", 4, U8, 1, NONE, 0)
 DD_LAYOUT(TargetHit, OFFSET, 0x10, OPT, NONE, "topic:hit.*")
 DD_UNVERIFIED(TargetHit, "目标数据 +0x10 是否命中，决定走 ApplyHit 还是 ApplyMiss（knowledge/dd1/events.md），test_events 的 hit.* 运行核对")
 DD_LAYOUT(TargetCrit, OFFSET, 0x11, OPT, RUNTIME, "topic:hit.*")
-DD_EVIDENCE(TargetCrit, ApplyHit, TARGET, 0, FUNC, 0, "49 8B 30 41 80 78 ?? 00", 6, U8, 1, NONE, 0)
+DD_EVIDENCE(TargetCrit, ApplyHit, TARGET, 0, FUNC, 0, "49 8B 30 41 80 78 ?? 00 74 ??", 6, U8, 1, NONE, 0)
 // 宽度（U1 修复 FA）
 DD_LAYOUT(HitDataScalarSize, SIZE, 4, OPT, NONE, "topic:hit.*")
 DD_UNVERIFIED(HitDataScalarSize, "目标数据的伤害（TargetDamage）按 float 读（movss，TargetDamage 的依据就是这条），是否命中、是否暴击（TargetHit、TargetCrit）按 1 字节读（cmp byte）；test_events 的 hit.* 运行核对")
@@ -677,11 +732,14 @@ DD_UNVERIFIED(ProtoBattleAdvanceRound, "battle.round.* 的 hook：void Battle::A
 DD_LAYOUT(ProtoCombatStartTurn, COUNT, 3, OPT, NONE, "topic:battle.turn.*")
 DD_UNVERIFIED(ProtoCombatStartTurn, "battle.turn.* 的 hook：int CombatStartTurn(behaviors*, prng*, Actor*)（4A5470），detour 按 3 个参数转发")
 // 原生事件的类名表：0x80 字节一项（Factory<X,128> 和 Factory<X,64> 都是，strcpy_s 的缓冲大小）；Query 最多 64 种（Factory<Query,64>）
-DD_LAYOUT(ClassNameStride, SIZE, 0x80, REQUIRED, RUNTIME, "core events.native events.query")
-DD_EVIDENCE(ClassNameStride, EventClassNames, HIT, 0, WINDOW, 128, "4C 8B C3 BA ?? ?? ?? ?? 48 89 84 FE", 4, U32, 1, NONE, 0)
-DD_EVIDENCE(ClassNameStride, QueryClassNames, HIT, 0, WINDOW, 128, "4C 8B C3 BA ?? ?? ?? ?? 48 89 84 FE", 4, U32, 1, NONE, 0)
+// U1 修复 FE（审核 C 的备注 7）：Event 和 Query 的类名表是两个 Factory 实例，Query 的步长拆成单独的项（原来是 ClassNameStride 的第
+// 2 条依据，锚在可选的 QueryClassNames 上：那条特征码失效时必需的 ClassNameStride 没法求值，DDCore 整体停用）
+DD_LAYOUT(ClassNameStride, SIZE, 0x80, REQUIRED, RUNTIME, "core events.native")
+DD_EVIDENCE(ClassNameStride, EventClassNames, HIT, 0, WINDOW, 128, "4C 8B C3 BA ?? ?? ?? ?? 48 89 84 FE ?? ?? ?? ??", 4, U32, 1, NONE, 0)
+DD_LAYOUT(QueryClassNameStride, SIZE, 0x80, OPT, RUNTIME, "events.query")
+DD_EVIDENCE(QueryClassNameStride, QueryClassNames, HIT, 0, WINDOW, 128, "4C 8B C3 BA ?? ?? ?? ?? 48 89 84 FE ?? ?? ?? ??", 4, U32, 1, NONE, 0)
 DD_LAYOUT(QueryClassCapacity, COUNT, 64, OPT, RUNTIME, "events.query")
-DD_EVIDENCE(QueryClassCapacity, QueryClassNames, HIT, 0, ENTRY, 0, "83 38 ?? 7C", 2, U8, 1, NONE, 0)
+DD_EVIDENCE(QueryClassCapacity, QueryClassNames, HIT, 0, ENTRY, 0, "83 38 ?? 7C ??", 2, U8, 1, NONE, 0)
 // listener 列表：EventManager / QueryDispatcher 的 +0 是 ListData 数组（按类型序号，0x20 字节一项：first、last、end、dirty）；
 // 列表项 EventListenerDataContainer 0x28 字节（+8 listener，+0x10 active），Query 的 BaseListenerDataContainer 0x18 字节。
 // EventTypeCount 最低的命中在 listener 的析构（361730）里，后面紧跟着按序号取 ListData（shl 5）、把匹配的表项 active 清零、
@@ -692,18 +750,23 @@ DD_LAYOUT(ListDataDirty, OFFSET, 0x18, REQUIRED, RUNTIME, "core events.native ev
 DD_EVIDENCE(ListDataDirty, EventTypeCount, HIT, 0, WINDOW, 128, "48 39 58 ?? 75 ?? C6 40 ?? 00 C6 42 ?? 01 48 83 C0 ??", 12, U8, 1, NONE, 0)
 DD_EVIDENCE(ListDataDirty, ListenerAdd, TARGET, 0, FUNC, 0, "C6 43 ?? 01 48 8B 43 08", 2, U8, 1, NONE, 0)
 DD_LAYOUT(ListenerEntrySize, SIZE, 0x28, REQUIRED, RUNTIME, "core events.native")
-DD_EVIDENCE(ListenerEntrySize, EventTypeCount, HIT, 0, WINDOW, 128, "48 39 58 ?? 75 ?? C6 40 ?? 00 C6 42 ?? 01 48 83 C0 ??", 17, U8, 1, NONE, 0)
-DD_EVIDENCE(ListenerEntrySize, ListenerAdd, TARGET, 0, FUNC, 0, "48 83 43 08 ?? EB", 4, U8, 1, NONE, 0)
-DD_LAYOUT(ListenerEntryListener, OFFSET, 0x08, REQUIRED, RUNTIME, "core events.native events.query")
+DD_EVIDENCE(ListenerEntrySize, EventTypeCount, HIT, 0, WINDOW, 128, "48 39 58 ?? 75 ?? C6 40 ?? 00 C6 42 ?? 01 48 83 C0 ?? 48 3B C1", 17, U8, 1, NONE, 0)
+DD_EVIDENCE(ListenerEntrySize, ListenerAdd, TARGET, 0, FUNC, 0, "48 83 43 08 ?? EB ??", 4, U8, 1, NONE, 0)
+// Event 的表项（EventListenerDataContainer）和 Query 的表项（BaseListenerDataContainer）是两个结构：listener、active 的位置现在相同，
+// 但 Query 那边只给 events.query 用。U1 修复 FE（审核 C 的应修 1）把 Query 表项的两个字段拆成单独的项（原来是 ListenerEntryListener、
+// ListenerEntryActive 的第 3 条依据），Query 的容器变了只停 events.query，不再经必需项拖下 DDCore
+DD_LAYOUT(ListenerEntryListener, OFFSET, 0x08, REQUIRED, RUNTIME, "core events.native")
 DD_EVIDENCE(ListenerEntryListener, EventTypeCount, HIT, 0, WINDOW, 128, "48 39 58 ?? 75 ?? C6 40 ?? 00 C6 42 ?? 01 48 83 C0 ??", 3, U8, 1, NONE, 0)
-DD_EVIDENCE(ListenerEntryListener, ListenerAdd, TARGET, 0, FUNC, 0, "48 89 7A ?? C6 42 ?? 01 48 89 32", 3, U8, 1, NONE, 0)
-DD_EVIDENCE(ListenerEntryListener, QueryListenerAdd, TARGET, 0, FUNC, 0, "48 89 42 ?? C6 42 ?? 01 48 83 43 08", 3, U8, 1, NONE, 0)
-DD_LAYOUT(ListenerEntryActive, OFFSET, 0x10, REQUIRED, RUNTIME, "core events.native events.query")
+DD_EVIDENCE(ListenerEntryListener, ListenerAdd, TARGET, 0, FUNC, 0, "48 89 7A ?? C6 42 ?? 01 48 89 32 48 89 42 ??", 3, U8, 1, NONE, 0)
+DD_LAYOUT(ListenerEntryActive, OFFSET, 0x10, REQUIRED, RUNTIME, "core events.native")
 DD_EVIDENCE(ListenerEntryActive, EventTypeCount, HIT, 0, WINDOW, 128, "48 39 58 ?? 75 ?? C6 40 ?? 00 C6 42 ?? 01 48 83 C0 ??", 8, U8, 1, NONE, 0)
 DD_EVIDENCE(ListenerEntryActive, ListenerAdd, TARGET, 0, FUNC, 0, "48 89 7A ?? C6 42 ?? 01 48 89 32", 6, U8, 1, NONE, 0)
-DD_EVIDENCE(ListenerEntryActive, QueryListenerAdd, TARGET, 0, FUNC, 0, "48 89 42 ?? C6 42 ?? 01 48 83 43 08", 6, U8, 1, NONE, 0)
 DD_LAYOUT(QueryListenerEntrySize, SIZE, 0x18, OPT, RUNTIME, "events.query")
-DD_EVIDENCE(QueryListenerEntrySize, QueryListenerAdd, TARGET, 0, FUNC, 0, "48 83 43 08 ?? C6 43", 4, U8, 1, NONE, 0)
+DD_EVIDENCE(QueryListenerEntrySize, QueryListenerAdd, TARGET, 0, FUNC, 0, "48 83 43 08 ?? C6 43 ?? 01", 4, U8, 1, NONE, 0)
+DD_LAYOUT(QueryListenerEntryListener, OFFSET, 0x08, OPT, RUNTIME, "events.query")
+DD_EVIDENCE(QueryListenerEntryListener, QueryListenerAdd, TARGET, 0, FUNC, 0, "48 89 42 ?? C6 42 ?? 01 48 83 43 08", 3, U8, 1, NONE, 0)
+DD_LAYOUT(QueryListenerEntryActive, OFFSET, 0x10, OPT, RUNTIME, "events.query")
+DD_EVIDENCE(QueryListenerEntryActive, QueryListenerAdd, TARGET, 0, FUNC, 0, "48 89 42 ?? C6 42 ?? 01 48 83 43 08 ?? C6 43 ?? 01 48 8B 43 ??", 6, U8, 1, NONE, 0)
 // Listener<T const> / Listener<T>：+0 虚表、+8 priority（int）、+0x10 std::function（0x40 字节，实现指针在其中 +0x38）
 // priority 的依据（U1b）：Event 列表排序的插入排序（3CCF00，std::sort 展开）按 *(int*)(listener+8) 比较：
 //   movzx ebp,[rdi+0x10]; mov r14,[rdi+8]; mov r12,[rdi+0x18]; movzx r13d,[rdi+0x20]（取表项的 active、listener、注册时刻、标志）……
@@ -711,7 +774,7 @@ DD_EVIDENCE(QueryListenerEntrySize, QueryListenerAdd, TARGET, 0, FUNC, 0, "48 83
 // 带 EventListenerDataContainer 的四个字段，整个 .text 只有这一处（两个版本都是）
 DD_LAYOUT(ListenerPriority, OFFSET, 0x08, REQUIRED, RUNTIME, "core events.native events.query")
 DD_EVIDENCE(ListenerPriority, NONE, NOSIG, 0, TEXT, 0, "0F B6 6F 10 4C 8B 77 08 4C 8B 67 18 44 0F B6 6F 20 40 84 ED 0F 84 ?? ?? ?? ?? 80 7E 10 00 74 ?? 48 8B 46 08 8B 48 ?? 41 39 4E ?? 0F 8C", 38, U8, 1, NONE, 0)
-DD_EVIDENCE(ListenerPriority, NONE, NOSIG, 0, TEXT, 0, "0F B6 6F 10 4C 8B 77 08 4C 8B 67 18 44 0F B6 6F 20 40 84 ED 0F 84 ?? ?? ?? ?? 80 7E 10 00 74 ?? 48 8B 46 08 8B 48 ?? 41 39 4E ?? 0F 8C", 42, U8, 1, NONE, 0)
+DD_EVIDENCE(ListenerPriority, NONE, NOSIG, 0, TEXT, 0, "0F B6 6F 10 4C 8B 77 08 4C 8B 67 18 44 0F B6 6F 20 40 84 ED 0F 84 ?? ?? ?? ?? 80 7E 10 00 74 ?? 48 8B 46 08 8B 48 ?? 41 39 4E ?? 0F 8C ?? ?? ?? ??", 42, U8, 1, NONE, 0)
 // std::function 的位置（U1b）：派发经 __RTDynamicCast 转成 Listener<T const> 之后调用其中的 std::function：
 //   mov rcx,[rdi+0x48]; test rcx,rcx; je; lea rax,[rbp+..]; mov [rbp+..],rax; mov rax,[rcx]; lea rdx,[rbp+..]; call [rax+0x10]; cmp eax,1
 // 0x48 = ListenerFunction + StdFunctionImpl（StdFunctionImpl 另有依据，所以这里核对的是 +0x10）。怪物受伤（5FC3E0，MonsterBlockReturn
@@ -744,7 +807,9 @@ DD_LAYOUT(ForgedListenerVtableSlots, COUNT, 1, OPT, NONE, "events.native events.
 DD_UNVERIFIED(ForgedListenerVtableSlots, "伪造的虚表只填槽 0（借一个现成 Listener 的析构）：假设游戏对我们的 listener 只经 vtable[-1] 的 COL 做 __RTDynamicCast、不调用别的虚函数（游戏不销毁我们的 listener，knowledge/dd1/events.md）；test_events 的伪造虚表主题运行核对")
 
 // 原生事件的负载（字段偏移相对事件对象起点，依据见 knowledge/dd1/events.md；只有 P2 的 test_events 运行证据）。
-// id 是 Ev<类名去掉 Event>_<字段>，_cap 是字符串字段的容量
+// id 是 Ev<类名去掉 Event>_<字段>，_cap 是字符串字段的容量。U1 修复 FE：更新后在候选运行里由 test_events（按字段类型和含义）和
+// DDCore（bool 的原始字节）写结构化核对记录，每个字段怎么查、在哪里触发见 tools/ddupdate/records.py 的 COVERAGE、
+// docs/11-candidate-scenario.md；下面 Qy* 同样
 DD_LAYOUT(EvHeroReachedDeathsDoor_hero, OFFSET, 0x10, OPT, NONE, "topic:actor.deathsdoor topic:native.HeroReachedDeathsDoorEvent")
 DD_UNVERIFIED(EvHeroReachedDeathsDoor_hero, "test_events")
 DD_LAYOUT(EvHeroReachedDeathsDoor_damage_type, OFFSET, 0x18, OPT, NONE, "topic:actor.deathsdoor topic:native.HeroReachedDeathsDoorEvent")
@@ -901,7 +966,7 @@ DD_UNVERIFIED(QueryPayloadFields, "上面 Qy* 的 22 个字段按 system.cpp 的
 DD_LAYOUT(StorageProfileSlot, OFFSET, 0x38, OPT, RUNTIME, "persist")
 DD_EVIDENCE(StorageProfileSlot, StorageManager, HIT, 0, ENTRY, 0, "45 33 ED 4C 89 6C 24 58 48 8B 0D ?? ?? ?? ?? 4C 8B 41 ?? 49 83 C0 ??", 18, U8, 1, NONE, 0)
 DD_LAYOUT(StorageDeviceName, OFFSET, 0x20, OPT, RUNTIME, "persist")
-DD_EVIDENCE(StorageDeviceName, StorageManager, HIT, 0, ENTRY, 0, "45 33 ED 4C 89 6C 24 58 48 8B 0D ?? ?? ?? ?? 4C 8B 41 ?? 49 83 C0 ??", 22, U8, 1, NONE, 0)
+DD_EVIDENCE(StorageDeviceName, StorageManager, HIT, 0, ENTRY, 0, "45 33 ED 4C 89 6C 24 58 48 8B 0D ?? ?? ?? ?? 4C 8B 41 ?? 49 83 C0 ?? 44 89 6C 24 ??", 22, U8, 1, NONE, 0)
 DD_LAYOUT(StorageDeviceNameCap, SIZE, 0x80, OPT, NONE, "persist")
 DD_UNVERIFIED(StorageDeviceNameCap, "设备名的字段宽度 char[0x80]（knowledge/dd1/campaign.md 的「存档」）；读的时候在宽度内截断，P4 场景的运行证据")
 // persist 的 4 个观察 hook 的原型（U1 修复 FA，审核 A 的 S1：hook 按固定的参数个数转发，persist 归为「写」；约定见文件开头，
@@ -953,9 +1018,10 @@ DD_LAYOUT(ProtoCreateAppSystems, COUNT, 1, OPT, NONE, "loader")
 DD_UNVERIFIED(ProtoCreateAppSystems, "早期 hook：void* Darkest::CreateAppSystems(App* rcx)（3E9320），加载器的 detour（loader/early_hook.h）按 1 个参数转发；加载器不读布局清单，更新后人工核实")
 
 // ============================================================================
-// 组（DD_GROUP，U1 修复 FB，审核 A 的 S4；格式见文件开头）。C++ 展开成空，tools/ddupdate 的 verify、repair、accept 用。
-// 组的划分来自 U1 修复 FA 的盘点（docs/u1/fa-report.md 第 2 节）。没有运行时能核对的成员的结构（技能表、原生事件和 Query 的
-// 负载、游戏名字表）不编组：它们本来就全部是 NONE，accept 时和其他 NONE 项一样逐项确认
+// 组（DD_GROUP，U1 修复 FB，审核 A 的 S4；格式见文件开头）。tools/ddupdate 的 verify、repair、accept 用，运行时核对按组停用（U1 修复 FD）。
+// 组的划分来自 U1 修复 FA 的盘点（docs/u1/fa-report.md 第 2 节）。没有运行时能核对的成员的结构不编组：技能对象（SkillEffects
+// 是 OFFLINE，其余 NONE）、原生事件和 Query 的负载（NONE）、枚举表和来源标志（OFFLINE）、游戏名字表（NONE）。NONE 项 accept 时
+// 逐项确认，OFFLINE 项的离线检查不过时 accept 一律拒绝。U1 修复 FC（审核 B 备注 2）补了职业对象的组（ActorClassStruct）
 // ============================================================================
 DD_GROUP(ActorVtableSlots, "Hero/Monster 虚表槽位和槽里函数的原型",
          VtSlotStress, VtSlotDamage, VtSlotHeal, VtSlotDeathsDoor, VtSlotDead, SlotAddBuff, SlotRemoveBuffs,
@@ -963,6 +1029,8 @@ DD_GROUP(ActorVtableSlots, "Hero/Monster 虚表槽位和槽里函数的原型",
 DD_GROUP(ActorStruct, "Actor 结构（生命、压力、最大生命、buff 组、标识、职业）和它的字段宽度",
          ActorHp, ActorStress, ActorMaxHpStat, ActorMaxHpMask, ActorBuffGroup, ActorNextGuid, HeroId, MonsterGuid,
          HeroClass, MonsterClass, ActorFloatSize, ActorIdSize)
+DD_GROUP(ActorClassStruct, "职业对象：ActorClass 基类的职业 id，HeroClass、MonsterClass 的技能表，MonsterClass 的受伤免疫标志",
+         MonsterClassCanBeDamagedDirectly, ClassId, ClassIdCap, HeroClassSkills, HeroClassMoveSkills, MonsterClassSkills)
 DD_GROUP(Roster, "Roster::System 和名册项（名册项里内嵌的 Hero）", RosterAlt, RosterHeroes, EntryHero)
 DD_GROUP(BuffInstance, "Buff::Instance 的字段、大小和宽度",
          InstSubType, InstSubHash, InstAmount, InstDuration, InstDurationType, InstSource, InstSourceData, InstRule,
@@ -981,11 +1049,19 @@ DD_GROUP(RaidBattle, "Raid 和内嵌的 Battle", RaidBattle, BattleMonsters, Bat
 DD_GROUP(HitData, "命中结算的参数（执行者、技能、目标、伤害、暴击）和两个 hook 的原型",
          AttackPerformer, AttackSkill, TargetActor, TargetDamage, TargetCrit,
          TargetHit, HitDataScalarSize, ProtoApplyHit, ProtoApplyMiss)
-DD_GROUP(Listener, "原生事件和 Query 的 listener 列表、伪造的 listener 虚表和 RTTI",
-         ListDataSize, ListDataDirty, ListenerEntrySize, ListenerEntryListener, ListenerEntryActive, QueryListenerEntrySize,
-         ListenerPriority, ListenerFunction, EventTime,
-         ProtoListenerAdd, ProtoQueryListenerAdd, ForgedListenerVtableSlots, RttiTypeDescriptorName, RttiBaseClassDescriptorSize,
+// U1 修复 FE（审核 C 的应修 1）：原来的 Listener 组跨了 ListData、两种表项、Listener<T>、Event 基类 5 个结构，可选的 EventTime、
+// QueryListenerEntrySize 一变就经组里的必需项拖下 DDCore。现在按结构拆开：Query 的表项、Event 基类的时间戳各成一组，变了只停
+// events.query、events.native（a6bb4da 时的行为）。必需项和可选项还在同一个组里的只有 ListenerObj：可选的是 RTTI 和伪造虚表的
+// NONE 项，它们不会让组不成立；能让它不成立的 ListenerPriority、ListenerFunction 自己就是必需项（ADR 0036「组规则」）
+DD_GROUP(ListData, "EventManager / QueryDispatcher 按类型序号的列表（ListData）", ListDataSize, ListDataDirty)
+DD_GROUP(ListenerEntry, "Event 的 listener 表项（EventListenerDataContainer）", ListenerEntrySize, ListenerEntryListener, ListenerEntryActive)
+DD_GROUP(QueryListenerEntry, "Query 的 listener 表项（BaseListenerDataContainer）", QueryListenerEntrySize, QueryListenerEntryListener,
+         QueryListenerEntryActive)
+DD_GROUP(ListenerObj, "Listener<T> 对象（priority、std::function）、伪造的 listener 虚表和 RTTI",
+         ListenerPriority, ListenerFunction, ForgedListenerVtableSlots, RttiTypeDescriptorName, RttiBaseClassDescriptorSize,
          RttiClassHierarchySize, RttiObjectLocatorSize)
+DD_GROUP(EventBase, "原生事件的基类（时间戳）和派生事件负载的读取表", EventTime, NativePayloadFields)
+DD_GROUP(QueryClassTable, "Query 的类名表（Factory<Query,64> 的步长和容量）", QueryClassNameStride, QueryClassCapacity)
 DD_GROUP(StdFunction, "MSVC std::function 和实现的虚表", StdFunctionSize, StdFunctionImpl, StdFuncImplVtableSlots, ProtoStdFuncDoCall)
 DD_GROUP(StdVector, "MSVC std::vector", StdVectorSize, StdVectorFirst, StdVectorLast)
 DD_GROUP(MonsterBlock, "怪物受伤的免疫判断（MonsterBlockReturn 附近）",
@@ -1028,3 +1104,245 @@ DD_GROUP(FnBattleAdvanceRound, "battle.round.* 的 hook 原型", BattleAdvanceRo
 DD_GROUP(FnCombatStartTurn, "battle.turn.* 的 hook 原型", CombatStartTurn, ProtoCombatStartTurn)
 DD_GROUP(FnUpdateStateInternal, "DDCore 每帧 hook 的原型", UpdateStateInternal, ProtoUpdateStateInternal)
 DD_GROUP(FnCreateAppSystems, "加载器早期 hook 的原型", CreateAppSystems, ProtoCreateAppSystems)
+
+// ============================================================================
+// 结构和字段的宽度（DD_STRUCT、DD_FIELDS，U1 修复 FC，审核 B 的阻断 2；格式见文件开头）。C++ 展开成空。verify 查同一结构里
+// 字段不重叠、不超出大小项：两个字段换序以后修复工具把其中一个修到另一个的偏移上（审核 B 的 inst_swap_amt_dur 样本），或者
+// 结果对象里插入字段（result_ptr8）时报出来。宽度按 C++ 的读写宽度（宽度项的说明），指针写 8；子对象、字符串没有登记大小的写 1
+// ============================================================================
+DD_STRUCT(Actor, NONE, "Actor（Hero、Monster 的基类）")
+DD_FIELDS(Actor, ActorFloatSize, ActorHp, ActorStress)
+DD_FIELDS(Actor, 1, ActorMaxHpStat)                      // 最大生命的 Stat 子对象（knowledge/dd1/combat.md：到 +0x7CC），
+                                                         // ActorMaxHpMask（+0x790）在它里面，只登记起点（U1 修复 FF）
+DD_FIELDS(Actor, 4, ActorMaxHpMask)                      // uint32（ActorFloatSize 的说明）
+DD_FIELDS(Actor, StdVectorSize, ActorBuffGroup)          // Buff::Group 开头的 vector<GroupEntry>，下一个组 guid 紧跟在后面
+DD_FIELDS(Actor, BuffGuidSize, ActorNextGuid)
+DD_STRUCT(Hero, NONE, "Hero", Actor)
+DD_FIELDS(Hero, ActorIdSize, HeroId)
+DD_FIELDS(Hero, 8, HeroClass)                            // HeroClass*
+DD_STRUCT(Monster, NONE, "Monster", Actor)
+DD_FIELDS(Monster, ActorIdSize, MonsterGuid)
+DD_FIELDS(Monster, 8, MonsterClass)                      // MonsterClass*
+DD_STRUCT(ActorClass, NONE, "职业对象的基类（HeroClass、MonsterClass）")
+DD_FIELDS(ActorClass, ClassIdCap, ClassId)
+DD_STRUCT(HeroClassObj, NONE, "HeroClass", ActorClass)
+DD_FIELDS(HeroClassObj, StdVectorSize, HeroClassSkills, HeroClassMoveSkills)
+DD_STRUCT(MonsterClassObj, NONE, "MonsterClass", ActorClass)
+DD_FIELDS(MonsterClassObj, StdVectorSize, MonsterClassSkills)
+DD_FIELDS(MonsterClassObj, 1, MonsterClassCanBeDamagedDirectly)
+DD_STRUCT(Campaign, NONE, "Campaign")
+DD_FIELDS(Campaign, RosterHeroes + StdVectorSize, RosterAlt)   // 内嵌的 Roster::System，至少到它的 vector 之后（U1 修复 FF）
+DD_STRUCT(RosterSystem, NONE, "Roster::System")
+DD_FIELDS(RosterSystem, StdVectorSize, RosterHeroes)
+DD_STRUCT(RosterEntry, NONE, "Roster::Entry")
+DD_FIELDS(RosterEntry, HeroId + ActorIdSize, EntryHero)  // 内嵌的 Hero，至少到 DDCore 读的最远字段 HeroId 之后（U1 修复 FF）
+DD_STRUCT(BuffInstanceObj, BuffInstanceSize, "Buff::Instance")
+DD_FIELDS(BuffInstanceObj, InstScalarSize, InstStat, InstSubHash, InstAmount, InstDuration, InstDurationType, InstSource,
+          InstSourceData, InstRule, InstIdHash, InstTarget, InstRuleFloat, InstRuleHash)
+DD_FIELDS(BuffInstanceObj, InstFlagSize, InstFalseRule, InstRemoveInactive, InstRemoveBattle)
+DD_FIELDS(BuffInstanceObj, GameTextCap, InstSubType, InstId, InstRuleString)
+DD_FIELDS(BuffInstanceObj, InstAdditionalCount * StdVectorSize, InstAdditional)   // 25 个 vector 的数组（U1 修复 FF，原来只算第一个）
+DD_FIELDS(BuffInstanceObj, StdVectorSize, InstClearOnRule)
+DD_STRUCT(BuffGroupEntryObj, BuffEntrySize, "Buff::Group 的元素（GroupEntry）")
+DD_FIELDS(BuffGroupEntryObj, BuffGuidSize, BuffEntryGuid)
+DD_FIELDS(BuffGroupEntryObj, BuffInstanceSize, BuffEntryInstance)
+DD_STRUCT(EffectObj, EffectReadSize, "Effect（大小项是 effect_get 一次读出的前缀，读的字段都要在它里面）")
+DD_FIELDS(EffectObj, EffectNameCap, EffectName)
+DD_FIELDS(EffectObj, EffectScalarSize, EffectTarget, EffectChance, EffectStress, EffectStun, EffectHeal, EffectHealPercent,
+          EffectCombatStatBuff, EffectDotPoison, EffectDotBleed, EffectDotBurn, EffectDotStress, EffectDuration, EffectBuffAmount,
+          EffectBuffDurationType)
+DD_FIELDS(EffectObj, EffectFlagSize, EffectOnHit, EffectOnMiss, EffectApplyOnce, EffectQueue, EffectSwap)
+DD_FIELDS(EffectObj, StdVectorSize, EffectBuffIds)
+DD_STRUCT(EffectApplyResultObj, EffectApplyResultSize, "ApplyEffect 的结果对象（+0 的计数没有登记）")
+DD_FIELDS(EffectApplyResultObj, StdVectorSize, EffectApplyResultGuids)
+DD_STRUCT(Raid, NONE, "Raid")
+DD_FIELDS(Raid, StdVectorSize, RaidHeroes)
+DD_FIELDS(Raid, BattleGuidCounter + BattleIntSize, RaidBattle)   // 内嵌的 Battle，至少到 DDCore 读的最远字段之后（U1 修复 FF）
+DD_FIELDS(Raid, 8, RaidPvpName)                          // 模式名的 char*（combat.cpp、system.cpp 按指针读）
+DD_STRUCT(Battle, NONE, "Battle")
+DD_FIELDS(Battle, StdVectorSize, BattleMonsters)
+DD_FIELDS(Battle, BattleIntSize, BattleRound, BattleState, BattleGuidCounter)
+DD_STRUCT(AttackData, NONE, "命中结算的攻击数据")
+DD_FIELDS(AttackData, 8, AttackPerformer, AttackSkill)
+DD_STRUCT(TargetData, NONE, "命中结算的目标数据")
+DD_FIELDS(TargetData, 8, TargetActor)
+DD_FIELDS(TargetData, HitDataScalarSize, TargetDamage)
+DD_FIELDS(TargetData, 1, TargetHit, TargetCrit)
+DD_STRUCT(ListData, ListDataSize, "EventManager / QueryDispatcher 按类型序号的列表（first、last、end、dirty）")
+DD_FIELDS(ListData, 1, ListDataDirty)
+DD_STRUCT(ListenerEntryObj, ListenerEntrySize, "EventListenerDataContainer")
+DD_FIELDS(ListenerEntryObj, 8, ListenerEntryListener)
+DD_FIELDS(ListenerEntryObj, 1, ListenerEntryActive)
+DD_STRUCT(QueryListenerEntryObj, QueryListenerEntrySize, "Query 的 BaseListenerDataContainer（listener、active 现在和 Event 的同位置）")
+DD_FIELDS(QueryListenerEntryObj, 8, QueryListenerEntryListener)
+DD_FIELDS(QueryListenerEntryObj, 1, QueryListenerEntryActive)
+DD_STRUCT(ListenerObj, NONE, "Listener<T>")
+DD_FIELDS(ListenerObj, 4, ListenerPriority)
+DD_FIELDS(ListenerObj, StdFunctionSize, ListenerFunction)
+DD_STRUCT(EventObj, NONE, "原生事件的基类")
+DD_FIELDS(EventObj, 8, EventTime)
+DD_STRUCT(RttiTypeDescriptor, NONE, "MSVC 的 TypeDescriptor")
+DD_FIELDS(RttiTypeDescriptor, 1, RttiTypeDescriptorName)
+DD_STRUCT(StdFunctionObj, StdFunctionSize, "MSVC std::function")
+DD_FIELDS(StdFunctionObj, 8, StdFunctionImpl)
+DD_STRUCT(StdVectorObj, StdVectorSize, "MSVC std::vector")
+DD_FIELDS(StdVectorObj, 8, StdVectorFirst, StdVectorLast)
+DD_STRUCT(MonsterBlockReturnCode, NONE, "MonsterBlockReturn 命中位置后面的代码：+52 是 lea 的 rel32，+56 是下一条指令")
+DD_FIELDS(MonsterBlockReturnCode, 4, MonsterBlockImmuneLeaDisp)
+DD_FIELDS(MonsterBlockReturnCode, 1, MonsterBlockImmuneLeaNext)
+DD_STRUCT(StorageManagerObj, NONE, "StorageManager")
+DD_FIELDS(StorageManagerObj, 8, StorageProfileSlot)
+DD_STRUCT(StorageDevice, NONE, "存档设备对象")
+DD_FIELDS(StorageDevice, StorageDeviceNameCap, StorageDeviceName)
+
+// U1 修复 FF（审核 C 备注 1）：原生事件、Query 的负载（宽度按 events/system.cpp 的读取类型：I32、U32、F32 是 4，B8 是 1，指针 8，
+// 字符串是它的 *_cap），技能对象，UGC 对象。字段都是 NONE、OFFLINE，不编组（组规则只管运行时核对的项）。事件负载的基类是 EventObj
+// （+8 的时间戳），负载字段不能落在它上面
+DD_STRUCT(EvHeroReachedDeathsDoorPayload, NONE, "native.HeroReachedDeathsDoorEvent 的负载", EventObj)
+DD_FIELDS(EvHeroReachedDeathsDoorPayload, 8, EvHeroReachedDeathsDoor_hero)
+DD_FIELDS(EvHeroReachedDeathsDoorPayload, 4, EvHeroReachedDeathsDoor_damage_type, EvHeroReachedDeathsDoor_source_id, EvHeroReachedDeathsDoor_source_type)
+DD_STRUCT(EvHeartAttackPayload, NONE, "native.HeartAttackEvent 的负载", EventObj)
+DD_FIELDS(EvHeartAttackPayload, 4, EvHeartAttack_heart_attacks)
+DD_FIELDS(EvHeartAttackPayload, 1, EvHeartAttack_flag0, EvHeartAttack_flag1, EvHeartAttack_flag2)
+DD_STRUCT(EvHeroDeathPayload, NONE, "native.HeroDeathEvent 的负载", EventObj)
+DD_FIELDS(EvHeroDeathPayload, 4, EvHeroDeath_hero_id)
+DD_STRUCT(EvMonsterDeathPayload, NONE, "native.MonsterDeathEvent 的负载", EventObj)
+DD_FIELDS(EvMonsterDeathPayload, 4, EvMonsterDeath_monster_guid, EvMonsterDeath_attacker_id, EvMonsterDeath_damage_type, EvMonsterDeath_class_field_d0, EvMonsterDeath_class_field_cc)
+DD_FIELDS(EvMonsterDeathPayload, 1, EvMonsterDeath_flag)
+DD_STRUCT(EvHeroAfflictionVirtuePayload, NONE, "native.HeroAfflictionVirtueEvent 的负载", EventObj)
+DD_FIELDS(EvHeroAfflictionVirtuePayload, 8, EvHeroAfflictionVirtue_hero)
+DD_STRUCT(EvRaidStartPayload, NONE, "native.RaidStartEvent 的负载", EventObj)
+DD_FIELDS(EvRaidStartPayload, 8, EvRaidStart_raid)
+DD_STRUCT(EvRaidFinishResultsPayload, NONE, "native.RaidFinishResultsEvent 的负载", EventObj)
+DD_FIELDS(EvRaidFinishResultsPayload, 8, EvRaidFinishResults_results)
+DD_STRUCT(EvTorchModifiedPayload, NONE, "native.TorchModifiedEvent 的负载", EventObj)
+DD_FIELDS(EvTorchModifiedPayload, 4, EvTorchModified_torch_before, EvTorchModified_torch_after, EvTorchModified_delta)
+DD_FIELDS(EvTorchModifiedPayload, 1, EvTorchModified_flag)
+DD_STRUCT(EvPreOnStartTownVisitPayload, NONE, "native.PreOnStartTownVisitEvent 的负载", EventObj)
+DD_FIELDS(EvPreOnStartTownVisitPayload, 1, EvPreOnStartTownVisit_flag)
+DD_STRUCT(EvTownEventOnStartTownVisitPayload, NONE, "native.TownEventOnStartTownVisitEvent 的负载", EventObj)
+DD_FIELDS(EvTownEventOnStartTownVisitPayload, 8, EvTownEventOnStartTownVisit_event)
+DD_STRUCT(EvBuildingStateChangedPayload, NONE, "native.BuildingStateChangedEvent 的负载", EventObj)
+DD_FIELDS(EvBuildingStateChangedPayload, EvBuildingStateChanged_name_cap, EvBuildingStateChanged_name)
+DD_FIELDS(EvBuildingStateChangedPayload, 4, EvBuildingStateChanged_value)
+DD_FIELDS(EvBuildingStateChangedPayload, 1, EvBuildingStateChanged_flag)
+DD_STRUCT(EvActivityOpenedPayload, NONE, "native.ActivityOpenedEvent 的负载", EventObj)
+DD_FIELDS(EvActivityOpenedPayload, 8, EvActivityOpened_activity)
+DD_FIELDS(EvActivityOpenedPayload, 1, EvActivityOpened_flag)
+DD_STRUCT(EvActivityFinishedPayload, NONE, "native.ActivityFinishedEvent 的负载", EventObj)
+DD_FIELDS(EvActivityFinishedPayload, 4, EvActivityFinished_activity_id)
+DD_STRUCT(EvHeroRecruitedPayload, NONE, "native.HeroRecruitedEvent 的负载", EventObj)
+DD_FIELDS(EvHeroRecruitedPayload, 4, EvHeroRecruited_hero_id)
+DD_STRUCT(EvHeroDismissedPayload, NONE, "native.HeroDismissedEvent 的负载", EventObj)
+DD_FIELDS(EvHeroDismissedPayload, 4, EvHeroDismissed_hero_id)
+DD_STRUCT(EvQuirkAppliedPayload, NONE, "native.QuirkAppliedEvent 的负载", EventObj)
+DD_FIELDS(EvQuirkAppliedPayload, 4, EvQuirkApplied_hero_id, EvQuirkApplied_kind)
+DD_FIELDS(EvQuirkAppliedPayload, EvQuirkApplied_quirk_cap, EvQuirkApplied_quirk)
+DD_STRUCT(EvHeroSkillUpgradedPayload, NONE, "native.HeroSkillUpgradedEvent 的负载", EventObj)
+DD_FIELDS(EvHeroSkillUpgradedPayload, 4, EvHeroSkillUpgraded_hero_id, EvHeroSkillUpgraded_skill_index)
+DD_STRUCT(EvInventoryAddItemPayload, NONE, "native.InventoryAddItemEvent 的负载", EventObj)
+DD_FIELDS(EvInventoryAddItemPayload, 8, EvInventoryAddItem_inventory, EvInventoryAddItem_item)
+DD_FIELDS(EvInventoryAddItemPayload, 4, EvInventoryAddItem_value)
+DD_STRUCT(EvInventoryPreMergePayload, NONE, "native.InventoryPreMergeEvent 的负载", EventObj)
+DD_FIELDS(EvInventoryPreMergePayload, 8, EvInventoryPreMerge_inventory, EvInventoryPreMerge_other)
+DD_STRUCT(EvInventoryPostMergePayload, NONE, "native.InventoryPostMergeEvent 的负载", EventObj)
+DD_FIELDS(EvInventoryPostMergePayload, 8, EvInventoryPostMerge_inventory, EvInventoryPostMerge_other)
+DD_STRUCT(EvEstateCurrencyChangePayload, NONE, "native.EstateCurrencyChangeEvent 的负载", EventObj)
+DD_FIELDS(EvEstateCurrencyChangePayload, 4, EvEstateCurrencyChange_currency, EvEstateCurrencyChange_delta)
+DD_STRUCT(QyCampingPointBuffPayload, NONE, "query.CampingPointBuffQuery 的负载")
+DD_FIELDS(QyCampingPointBuffPayload, 4, QyCampingPointBuff_points)
+DD_STRUCT(QyCurioInteractionBuffPayload, NONE, "query.CurioInteractionBuffQuery 的负载")
+DD_FIELDS(QyCurioInteractionBuffPayload, 8, QyCurioInteractionBuff_hero, QyCurioInteractionBuff_curio)
+DD_FIELDS(QyCurioInteractionBuffPayload, 4, QyCurioInteractionBuff_stress, QyCurioInteractionBuff_heal)
+DD_STRUCT(QyFindNonRosterHeroesPayload, NONE, "query.FindNonRosterHeroesQuery 的负载")
+DD_FIELDS(QyFindNonRosterHeroesPayload, 8, QyFindNonRosterHeroes_container)
+DD_STRUCT(QyInventoryExtraStackingLimitPayload, NONE, "query.InventoryExtraStackingLimitQuery 的负载")
+DD_FIELDS(QyInventoryExtraStackingLimitPayload, 4, QyInventoryExtraStackingLimit_item_id, QyInventoryExtraStackingLimit_arg, QyInventoryExtraStackingLimit_limit)
+DD_STRUCT(QyInventoryReplacementEffectIdPayload, NONE, "query.InventoryReplacementEffectIdQuery 的负载")
+DD_FIELDS(QyInventoryReplacementEffectIdPayload, 4, QyInventoryReplacementEffectId_item_id, QyInventoryReplacementEffectId_arg, QyInventoryReplacementEffectId_effect_id)
+DD_STRUCT(QyIsDisabledPayload, NONE, "query.IsDisabledQuery 的负载")
+DD_FIELDS(QyIsDisabledPayload, 4, QyIsDisabled_hero_id)
+DD_FIELDS(QyIsDisabledPayload, 1, QyIsDisabled_disabled)
+DD_STRUCT(QyLootDarknessBuffPayload, NONE, "query.LootDarknessBuffQuery 的负载")
+DD_FIELDS(QyLootDarknessBuffPayload, 4, QyLootDarknessBuff_light, QyLootDarknessBuff_arg)
+DD_FIELDS(QyLootDarknessBuffPayload, 8, QyLootDarknessBuff_result)
+DD_STRUCT(QyProvisionIsItemTooltipsEnabledPayload, NONE, "query.ProvisionIsItemTooltipsEnabledQuery 的负载")
+DD_FIELDS(QyProvisionIsItemTooltipsEnabledPayload, 1, QyProvisionIsItemTooltipsEnabled_enabled)
+DD_STRUCT(QyProvisionSupplyBuffPayload, NONE, "query.ProvisionSupplyBuffQuery 的负载")
+DD_FIELDS(QyProvisionSupplyBuffPayload, 8, QyProvisionSupplyBuff_items_first)
+DD_STRUCT(QyTownGoldInterestBuffPayload, NONE, "query.TownGoldInterestBuffQuery 的负载")
+DD_FIELDS(QyTownGoldInterestBuffPayload, 4, QyTownGoldInterestBuff_interest)
+DD_STRUCT(QyTownVisitIdleStressBuffPayload, NONE, "query.TownVisitIdleStressBuffQuery 的负载")
+DD_FIELDS(QyTownVisitIdleStressBuffPayload, 4, QyTownVisitIdleStressBuff_stress_relief)
+DD_FIELDS(QyTownVisitIdleStressBuffPayload, 1, QyTownVisitIdleStressBuff_flag)
+DD_STRUCT(SkillObj, MonsterSkillSize, "技能对象（英雄技能的步长 HeroSkillSize 比怪物的大，共有的字段要在小的那个里面）")
+DD_FIELDS(SkillObj, GameTextCap, SkillId, SkillType)        // char[64]（combat.cpp 按 DD_COMBAT_TEXT 读）
+DD_FIELDS(SkillObj, SkillScalarSize, SkillLevel)
+DD_FIELDS(SkillObj, 1, SkillFriendly)
+DD_FIELDS(SkillObj, StdVectorSize, SkillEffects)
+DD_STRUCT(UserServicesObj, NONE, "UserServicesInterface")
+DD_FIELDS(UserServicesObj, StdVectorSize, UserServicesInstalled)
+DD_STRUCT(UgcObject, NONE, "UserGeneratedContent（已安装的 Mod）")
+DD_FIELDS(UgcObject, UgcPathCap, UgcPath)
+DD_FIELDS(UgcObject, UgcIdSize, UgcObjectId)
+DD_STRUCT(UgcIdObj, UgcIdSize, "UGCId（name char[UgcIdNameCap] 在 +0，source 在它后面）")
+DD_FIELDS(UgcIdObj, UgcIdSourceCap, UgcIdSource)
+
+// ============================================================================
+// 只有位置型运行时依据的项（DD_POSITIONAL，U1 修复 FC，审核 B 的阻断 2、应修 4、应修 5；格式见文件开头）
+// ============================================================================
+DD_POSITIONAL(InstSubType, "复制构造的逐字段复制里按次序取（movups 一串）")
+DD_POSITIONAL(InstSubHash, "复制构造的一串 int 复制里按次序取")
+DD_POSITIONAL(InstAmount, "复制构造的一串 int 复制里按次序取；和 duration 换序时依据照样成立（审核 B 的阻断 2）")
+DD_POSITIONAL(InstSource, "复制构造的一串 int 复制里按次序取；和 sourcedata 换序时任何依据都发现不了（审核 B 的应修 4）")
+DD_POSITIONAL(InstSourceData, "复制构造的一串 int 复制里按次序取")
+DD_POSITIONAL(InstId, "复制构造的逐字段复制里按次序取（movups 一串）")
+DD_POSITIONAL(InstIdHash, "复制构造的复制里按次序取")
+DD_POSITIONAL(InstTarget, "复制构造的复制里按次序取")
+DD_POSITIONAL(InstRemoveInactive, "复制构造的 byte 复制里按次序取")
+DD_POSITIONAL(InstRemoveBattle, "复制构造的 byte 复制里按次序取")
+DD_POSITIONAL(InstRuleString, "复制构造的逐字段复制里按次序取（movups 一串）")
+DD_POSITIONAL(EffectDotBurn, "解析函数里按解析次序取（键名的 rip 位移是通配，没有核对键名）")
+DD_POSITIONAL(EffectDotStress, "解析函数里按解析次序取（键名的 rip 位移是通配，没有核对键名）")
+DD_POSITIONAL(EffectOnHit, "解析函数开头一串 lea 里按次序取")
+DD_POSITIONAL(EffectOnMiss, "解析函数开头一串 lea 里按次序取")
+DD_POSITIONAL(EffectApplyOnce, "解析函数开头一串 lea 里按次序取")
+DD_POSITIONAL(EffectQueue, "解析函数开头一串 lea 里按次序取")
+
+// ============================================================================
+// 反汇编复核关联的函数（DD_FUNC，U1 修复 FF，审核 C 的阻断 1；格式见文件开头）。组里的项自动关联组里特征码和 RUNTIME 项的函数，
+// 这里只补不在组里、又有特征码能找到函数的项
+// ============================================================================
+DD_FUNC(EffectListKillEnemyTypes, ParseEffectFile)       // 4F02D0 解析时按这些上限读列表
+DD_FUNC(EffectListBuffIds, ParseEffectFile)
+DD_FUNC(EffectListSummonMonsters, ParseEffectFile)
+DD_FUNC(EffectListSummonRanks, ParseEffectFile)
+DD_FUNC(EffectListSetMonsterClassIds, ParseEffectFile)
+
+// ============================================================================
+// 允许人工声明的项（DD_ATTEST，U1 修复 FF，审核 C 的阻断 1；格式见文件开头）。候选运行确认不了（覆盖表里只有弱检查，或者写明不能
+// 用运行记录确认）、反汇编复核也用不上（原型、表、没有关联函数）的 NONE 项。这是 FF 的提案，用户审定之前不当作已批准
+// （docs/08-handoff.md 的待定事项、docs/u1/ff-report.md 的人工声明候选表），删掉一行就收回
+// ============================================================================
+DD_ATTEST(ProtoCreateAppSystems, "加载器的早期 hook，加载器不读布局清单；候选运行只看得到 detour 转发后返回（弱检查）。核实：入口和调用点只用 rcx")
+DD_ATTEST(ProtoAppShutdown, "detour 原样转发 rcx、rdx、r8、r9，只有栈上或浮点参数时才会出错；候选运行只看得到经过 detour（弱检查）。核实：入口不读栈参数和 xmm")
+DD_ATTEST(ProtoSaveSlotBackup, "detour 原样转发四个整数寄存器；候选运行只看得到返回（弱检查）。核实：入口不读栈参数和 xmm")
+DD_ATTEST(BuiltinStatus, "名字表，IsRuleActive 按名字的哈希比较，运行中看不到；覆盖表写明不能用运行记录确认。核实：dd_disasm 里逐个比较的立即数")
+DD_ATTEST(EffectTargets, "名字表，候选运行只核对项数（弱检查）。核实：EffectTarget 名字表（静态初始化）逐项对照")
+DD_ATTEST(EffectBlockMax, "strncpy_s 的缓冲大小，运行中看不到，函数没有特征码（不能反汇编复核）。核实：2904D0 一带的缓冲大小")
+DD_ATTEST(EffectReadSize, "effect_get 一次读的前缀，候选运行只看得到前缀可读（弱检查）。核实：Effect 对象不小于它（构造、复制的大小）")
+DD_ATTEST(QyTownGoldInterestBuff_interest, "游戏没有这个 Query 的派发点（docs/07-event-coverage.md），test_events 收不到、DDCore 也不会读到")
+DD_ATTEST(EvActivityOpened_activity, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryAddItem_inventory, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryAddItem_item, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPreMerge_inventory, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPreMerge_other, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPostMerge_inventory, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPostMerge_other, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvRaidFinishResults_results, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvRaidStart_raid, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvTownEventOnStartTownVisit_event, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(QyCurioInteractionBuff_curio, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(QyFindNonRosterHeroes_container, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(QyLootDarknessBuff_result, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(QyProvisionSupplyBuff_items_first, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")

@@ -3,6 +3,8 @@
 #endif
 #include "framework.h"
 #include "DDModLoaderGUI.h"
+#include "Resource.h"
+#include "../../common/dll_config.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -256,19 +258,9 @@ static std::wstring ReadTitleFromDir(const std::wstring& dir) {
 }
 
 // ---------- 配置 ----------
-static std::unordered_map<std::wstring, bool> LoadConfig(const std::wstring& path) {
-    std::unordered_map<std::wstring, bool> m;
-    FILE* f = nullptr;
-    _wfopen_s(&f, path.c_str(), L"r, ccs=UTF-8");
-    if (!f) return m;
-    wchar_t line[4096];
-    while (fgetws(line, 4096, f)) {
-        std::wstring s = line;
-        while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r')) s.pop_back();
-        if (s.size() < 3 || s[1] != L'|') continue;
-        m[NormalizePath(s.substr(2))] = (s[0] == L'1');
-    }
-    fclose(f);
+static dd::common::DllConfig LoadConfig(const std::wstring& path) {
+    dd::common::DllConfig m;
+    dd::common::LoadDllConfig(path, m);
     return m;
 }
 
@@ -770,7 +762,7 @@ static void UpdateToggleButtonText() {
 }
 
 static void CountModStats(const std::wstring& modName,
-    const std::unordered_map<std::wstring, bool>& cfg,
+    const dd::common::DllConfig& cfg,
     int& enabled, int& total)
 {
     enabled = 0;
@@ -778,8 +770,8 @@ static void CountModStats(const std::wstring& modName,
     for (auto& x : g_entries) {
         if (_wcsicmp(x.modName.c_str(), modName.c_str()) != 0) continue;
         ++total;
-        auto it = cfg.find(NormalizePath(x.fullPath));
-        if (it == cfg.end() || it->second) ++enabled;
+        bool listed = false;
+        if (dd::common::DllConfigEnabled(cfg, x.fullPath, listed)) ++enabled;
     }
 }
 
@@ -873,8 +865,8 @@ static void RefreshList() {
         ListView_SetItemText(g_hList, (int)i, 1, (LPWSTR)e.dllName.c_str());
         ListView_SetItemText(g_hList, (int)i, 2, (LPWSTR)e.fullPath.c_str());
 
-        auto it = cfg.find(NormalizePath(e.fullPath));
-        bool enabled = (it == cfg.end()) ? true : it->second;
+        bool listed = false;
+        bool enabled = dd::common::DllConfigEnabled(cfg, e.fullPath, listed);
         ListView_SetCheckState(g_hList, (int)i, enabled ? TRUE : FALSE);
     }
 
@@ -885,7 +877,7 @@ static void RefreshList() {
     UpdateToggleButtonText();
 }
 
-static void SaveAll() {
+static void SaveConfigFromList() {
     std::vector<std::pair<std::wstring, bool>> items;
     int n = ListView_GetItemCount(g_hList);
     for (int i = 0; i < n; ++i) {
@@ -893,10 +885,16 @@ static void SaveAll() {
                           ListView_GetCheckState(g_hList, i) != FALSE });
     }
     SaveConfig(g_configPath, items);
+}
+
+static void SaveAll() {
+    SaveConfigFromList();
     MessageBoxW(g_hWnd, g_loc->msgSaved, g_loc->msgInfoTitle, MB_OK | MB_ICONINFORMATION);
 }
 
 static void LaunchViaSteam() {
+    // 从 GUI 启动即应用当前勾选状态，不必先点保存
+    SaveConfigFromList();
     HINSTANCE r = ShellExecuteW(nullptr, L"open",
         L"steam://rungameid/262060", nullptr, nullptr, SW_SHOWNORMAL);
     if ((INT_PTR)r <= 32) {
@@ -911,6 +909,8 @@ static bool LaunchOneOffline(const std::wstring& exe, const std::wstring& workDi
 }
 
 static void LaunchOffline() {
+    // 从 GUI 启动即应用当前勾选状态，不必先点保存
+    SaveConfigFromList();
     const std::wstring exe64 = g_gameRoot + L"\\_windowsnosteam\\win64\\Darkest.exe";
     const std::wstring dir64 = g_gameRoot + L"\\_windowsnosteam\\win64";
     const std::wstring exe32 = g_gameRoot + L"\\_windowsnosteam\\win32\\Darkest.exe";
@@ -1238,12 +1238,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     wc.hInstance = hInst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_DDMODLOADERGUI));
+    wc.hIconSm = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_SMALL));
     wc.lpszClassName = L"DDModLoaderConfig";
     RegisterClassExW(&wc);
 
     g_hWnd = CreateWindowExW(0, L"DDModLoaderConfig", g_loc->appTitle,
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 600,
         nullptr, nullptr, hInst, nullptr);
+    // 显式设置窗口图标，保证标题栏、任务栏和 Alt+Tab 都显示应用图标
+    SendMessageW(g_hWnd, WM_SETICON, ICON_BIG, (LPARAM)wc.hIcon);
+    SendMessageW(g_hWnd, WM_SETICON, ICON_SMALL, (LPARAM)wc.hIconSm);
 
     ShowWindow(g_hWnd, nCmdShow);
     UpdateWindow(g_hWnd);

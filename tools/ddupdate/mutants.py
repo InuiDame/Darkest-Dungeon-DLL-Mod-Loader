@@ -53,6 +53,7 @@ class Sample:
     truth: dict = dataclasses.field(default_factory=dict)
     notes: list = dataclasses.field(default_factory=list)
     path: str = ""
+    confirm: tuple = ()   # U1 修复 FF：accept 的确认清单里必须有的项（verify 看不到、只能靠确认挡住的变化）
 
 
 class Ctx:
@@ -546,6 +547,111 @@ def build_twin_callers(ctx):
              f"两边都调用的函数 {len(funcs_a & funcs_b)} 个")
 
 
+# ---- 12. 审核 B 的三个阻断形状（U1 修复 FC，吸收 build/u1review2 的 self/mut_getter5.py 和 mut/gen.py） ----
+
+GETTER_INSERT = 5
+
+
+def build_getter5(ctx):
+    """Actor 基类在第 5 个虚函数的位置加了一个虚函数（例如 virtual int GetXxx() const），Hero、Monster 的覆盖都是取一个 int
+    字段的叶函数（mov eax,[rcx+X]; ret，和槽 5 原来的 GetId 形状相同）。两张虚表在第 5 槽插入，后面整体后移一槽，原来的最后
+    一槽去掉。新函数放在 .text 的空隙里，没有异常目录表项（叶函数）。"""
+    for sid, field in (("HeroVtable", 0x1380), ("MonsterVtable", 0x1324)):
+        stub = ctx.pe.alloc_text(16)
+        ctx.pe.write(stub, b"\x8b\x81" + struct.pack("<I", field) + b"\xc3")
+        table = ctx.sigs[sid].resolved
+        n = _vtable_slots(ctx, table)
+        slots = [ctx.pe.u64(table + i * 8) for i in range(n)]
+        new = slots[:GETTER_INSERT] + [ctx.image.base + stub] + slots[GETTER_INSERT:n - 1]
+        ctx.pe.write(table, b"".join(struct.pack("<Q", v) for v in new))
+        ctx.note(f"{sid} {table:X}：{n} 个槽，在第 {GETTER_INSERT} 槽插入 {stub:X}（mov eax,[rcx+{field:X}h]; ret），后面整体后移一槽")
+    for iid in ("VtSlotDeathsDoor", "VtSlotDead", "VtSlotDamage", "VtSlotHeal", "VtSlotStress", "SlotAddBuff", "SlotRemoveBuffs"):
+        value = ctx.manifest.items[iid].value
+        if value >= GETTER_INSERT:
+            ctx.truth["layout"][iid] = value + 1
+
+
+def _swap_disp(ctx, sid, regs, a, b, base=0, size=4):
+    """以 regs 为基址、位移 base+a / base+b、宽度 size 的访问互换位移（审核 B 的 gen.py）。"""
+    fb, fe = ctx.func_of(sid)
+    done = []
+    for ins in ctx.insns(fb, fe):
+        op = pepatch.mem_operand(ins)
+        if op is None or op.mem.index != 0 or op.mem.base == 0 or ctx.reg(op.mem.base) not in regs:
+            continue
+        d = op.mem.disp
+        if d in (base + a, base + b) and op.size == size:
+            new = base + b if d == base + a else base + a
+            pepatch.set_field(ctx.pe, ctx.cs, ins.address, "disp", new)
+            done.append(f"{ins.address:X} {ins.mnemonic} {ins.op_str} → {new:#x}")
+    ctx.note(f"{sid}：互换 {base + a:#x}/{base + b:#x} 的 {len(done)} 条访问：" + "；".join(done))
+
+
+def _inplace(ctx, sid, insert=None, drop=(), what=""):
+    """函数原地重排（插入、删除指令），后面的空隙要放得下（审核 B 的 gen.py）。"""
+    fb, fe = ctx.func_of(sid)
+    code, _amap, _labels = pepatch.assemble(ctx.pe, ctx.cs, fb, fe, fb, insert=insert or {}, drop=set(drop))
+    entries = ctx.pe.runtime_functions()
+    nxt = min(e[0] for e in entries if e[0] > fb)
+    if fb + len(code) > nxt:
+        raise pepatch.PatchError(f"{sid} 原地重排后 {len(code):#x} 字节，放不下（下一个函数 {nxt:X}）")
+    ctx.pe.write(fb, code + b"\xcc" * (nxt - fb - len(code)))
+    unwind = next(e[2] for e in entries if e[0] == fb)
+    ctx.pe.write_runtime_functions([e for e in entries if e[0] != fb] + [(fb, fb + len(code), unwind)])
+    ctx.note(f"{what}：{sid} {fb:X} 原地重排 {fe - fb:#x} → {len(code):#x}（下一个函数 {nxt:X}）")
+
+
+def _find(ctx, sid, text):
+    fb, fe = ctx.func_of(sid)
+    hits = [i for i in ctx.insns(fb, fe) if f"{i.mnemonic} {i.op_str}" == text]
+    if len(hits) != 1:
+        raise pepatch.PatchError(f"{sid} 里「{text}」有 {len(hits)} 条，预期 1 条")
+    return hits[0]
+
+
+INST_FUNCS = (("BuffInstanceCtor", {"rcx", "rbx"}, 0), ("BuffRuleActive", {"r15"}, 0), ("BuffGroupErase", {"rsi", "r14"}, 8),
+              ("BuffDurationUpkeep", {"rbx"}, 8), ("BuffGroupAdd", {"rsp"}, 0x28))
+
+
+def build_inst_swap_amt_dur(ctx):
+    """Buff::Instance 的 amount（float，0x48）和 duration（int，0x4C）在源码里换了顺序。复制构造按偏移升序逐个 4 字节复制，
+    字节不变；构造函数原来一条 qword 清零 sub_hash 和 amount、再把 duration 设成 -1，换序后改成 dword 清零 sub_hash、
+    duration = -1、amount 清零；其余函数里 Instance 的 0x48 / 0x4C 访问互换（BuffGroupErase 逐成员按偏移复制，字节不变）。"""
+    for sid, regs, base in INST_FUNCS:
+        if sid not in ("BuffInstanceCtor", "BuffGroupErase"):
+            _swap_disp(ctx, sid, regs, 0x48, 0x4C, base)
+    q = _find(ctx, "BuffInstanceCtor", "mov qword ptr [rcx + 0x44], rdi")
+    m1 = _find(ctx, "BuffInstanceCtor", "mov dword ptr [rcx + 0x4c], 0xffffffff")
+    pepatch.set_field(ctx.pe, ctx.cs, m1.address, "disp", 0x48)
+    nxt = _find(ctx, "BuffInstanceCtor", "mov qword ptr [rcx + 0x50], 9")
+    _inplace(ctx, "BuffInstanceCtor", insert={q.address: [b"\x89\x79\x44"], nxt.address: [b"\x89\x79\x4c"]}, drop={q.address},
+             what="构造：qword 清零拆成两个 dword")
+    ctx.truth["layout"]["InstAmount"] = 0x4C
+    ctx.truth["layout"]["InstDuration"] = 0x48
+
+
+def build_result_ptr8(ctx):
+    """ApplyEffect 的结果对象在 +8（guid 的 vector 之前）插入一个指针：{int 计数; void* 新字段; vector<uint32>}，vector 移到
+    +0x10，对象 0x28 字节。函数开头的清零多一条 mov [rcx+20h],rdx。"""
+    at = _find(ctx, "ApplyEffect", "mov qword ptr [rcx + 0x18], rdx")
+    _inplace(ctx, "ApplyEffect", insert={at.address + len(at.bytes): [bytes.fromhex("48 89 51 20")]}, what="清零多一条 +0x20")
+    ctx.truth["layout"]["EffectApplyResultGuids"] = 0x10
+    ctx.truth["layout"]["EffectApplyResultSize"] = 0x28
+
+
+def build_result_tail_flag(ctx):
+    """审核 C 的阻断 2（吸收 build/u1review3/main/gen3.py）：ApplyEffect 的结果对象在 vector 之后加一个没有默认初始化的 bool
+    （{int 计数; vector<uint32>; bool 新字段}，0x28 字节）。构造时不清零（没有默认成员初始化，MSVC 不生成存储），ApplyEffect
+    返回前写它：mov byte ptr [rax+20h],1，紧跟在最后那条 mov rax,[rbp-68h]（返回值）之后。开头的清零不变。"""
+    fb, fe = ctx.func_of("ApplyEffect")
+    hits = [i for i in ctx.insns(fb, fe) if f"{i.mnemonic} {i.op_str}" == "mov rax, qword ptr [rbp - 0x68]"]
+    if not hits:
+        raise pepatch.PatchError("ApplyEffect 里没有 mov rax, qword ptr [rbp - 0x68]")
+    at = hits[-1]
+    _inplace(ctx, "ApplyEffect", insert={at.address + len(at.bytes): [bytes.fromhex("C6 40 20 01")]}, what="返回前写新字段 +0x20")
+    ctx.truth["layout"]["EffectApplyResultSize"] = 0x28
+
+
 # ---- 样本表 ----
 # verify：failures 是 {(名字, 类别)}；repair：status 是 {名字: ok / repaired / manual}（没列出的项要求 ok 或 unverified）
 # U1 修复 FB：repair 的预期里多了同组升级（S4）的项（组的定义在 layout.inc 末尾的 DD_GROUP）
@@ -557,6 +663,11 @@ INST_MOVED = ("InstSubHash", "InstAmount", "InstDuration", "InstDurationType", "
               "InstFalseRule", "InstId", "InstIdHash", "InstTarget", "InstRemoveInactive", "InstRemoveBattle", "InstRuleFloat",
               "InstRuleString", "InstRuleHash")
 INST_RUN_ONLY = ("InstSubHash", "InstAmount", "InstSource", "InstSourceData")
+# U1 修复 FC：只有位置型依据的 Instance 字段（layout.inc 的 DD_POSITIONAL）。同组有变化时没修的改成需要人工，修过的留在补丁里
+INST_POSITIONAL = ("InstSubType", "InstSubHash", "InstAmount", "InstSource", "InstSourceData", "InstId", "InstIdHash",
+                   "InstTarget", "InstRemoveInactive", "InstRemoveBattle", "InstRuleString")
+# U1 修复 FC：verify 的组级结论（审核 B 的阻断 2），值是不成立的成员；这些组里其余成员都是 group 类失效（selftest 按组展开）
+ACTOR_SLOT_GROUP = ("VtSlotStress", "VtSlotDamage", "VtSlotHeal", "VtSlotDeathsDoor", "VtSlotDead", "SlotAddBuff", "SlotRemoveBuffs")
 
 SAMPLES = [
     Sample(
@@ -574,7 +685,10 @@ SAMPLES = [
         "同上，只挪一个函数",
         build_relocate_sched,
         verify={"exit": 2, "failures": {("QueryListenerAdd", "optional"), ("ListenerEntryListener", "required"),
-                                         ("ListenerEntryActive", "required"), ("QueryListenerEntrySize", "optional")}},
+                                         ("ListenerEntryActive", "required"), ("QueryListenerEntrySize", "optional")},
+                # U1 修复 FC：QueryListenerAdd 失效，Query 的 listener 依据 blocked，listener 组整组不成立（运行时同样整组停用）
+                "groups": {"Listener": ["ListenerEntryListener", "ListenerEntryActive", "QueryListenerEntrySize"],
+                           "FnQueryListenerAdd": ["QueryListenerAdd"]}},
         # U1 修复 FB（S4）：QueryListenerAdd 被重新定位，同组（FnQueryListenerAdd）的原型项要人工看
         repair={"exit": 1, "status": {"QueryListenerAdd": "repaired", "ProtoQueryListenerAdd": "manual"}}),
     Sample(
@@ -614,7 +728,8 @@ SAMPLES = [
         "提前返回的路径在末尾；原来的序言整体后移 5 字节，函数挪到新地址（变长了放不回原处），调用者和 UNWIND_INFO 同步改",
         "提前返回的路径放在同一个异常目录表项里（MSVC 可能把它拆成单独的表项）；只挪了这一个函数",
         build_hook_entry,
-        verify={"exit": 1, "failures": {("ConsumeHealthDamageBlock", "optional"), ("VtSlotDamage", "optional")}},
+        verify={"exit": 1, "failures": {("ConsumeHealthDamageBlock", "optional"), ("VtSlotDamage", "optional")},
+                "groups": {"ActorVtableSlots": ["VtSlotDamage"], "FnConsumeHealthDamageBlock": ["ConsumeHealthDamageBlock"]}},
         # U1 修复 FB（S4）：ConsumeHealthDamageBlock 需要人工 → 它的原型项；VtSlotDamage 需要人工 → 虚表槽组里全部原型项
         repair={"exit": 1, "status": {"ConsumeHealthDamageBlock": "manual", "VtSlotDamage": "manual",
                                       "ProtoConsumeHealthDamageBlock": "manual",
@@ -634,7 +749,9 @@ SAMPLES = [
         verify={"exit": 2, "failures": {("VtSlotHeal", "misbind"), ("VtSlotHeal", "optional"), ("ActorHp", "optional"),
                                          ("ActorMaxHpStat", "optional"), ("ActorMaxHpMask", "optional"),
                                          ("DamageEpsilonBits", "optional"), ("VtSlotDamage", "optional"),
-                                         ("VtSlotDeathsDoor", "optional"), ("VtSlotDead", "optional")}},
+                                         ("VtSlotDeathsDoor", "optional"), ("VtSlotDead", "optional")},
+                "groups": {"ActorVtableSlots": ["VtSlotDamage", "VtSlotHeal", "VtSlotDeathsDoor", "VtSlotDead"],
+                           "ActorStruct": ["ActorHp", "ActorMaxHpStat", "ActorMaxHpMask"]}},
         # 槽号本身按依据搜索（槽里的函数还要和基线里的是同一个）；按固定槽号取函数的项不在换了的函数里重新找，报需要人工。
         # U1 修复 FB（S4）：槽号变了 → 虚表槽组的原型项要人工看；ActorHp 需要人工 → Actor 结构组的两个宽度项要人工看
         repair={"exit": 1, "status": {"VtSlotDamage": "repaired", "VtSlotHeal": "repaired", "VtSlotDeathsDoor": "repaired",
@@ -661,11 +778,15 @@ SAMPLES = [
         verify={"exit": 1, "failures": {(name, "optional") for name in (
             "EffectTarget", "EffectChance", "EffectStress", "EffectStun", "EffectHeal", "EffectHealPercent", "EffectCombatStatBuff",
             "EffectDotPoison", "EffectDotBleed", "EffectDotBurn", "EffectDotStress", "EffectDuration", "EffectOnHit", "EffectOnMiss",
-            "EffectApplyOnce", "EffectQueue", "EffectBuffAmount", "EffectBuffIds", "EffectSwap", "EffectBuffDurationType")}},
+            "EffectApplyOnce", "EffectQueue", "EffectBuffAmount", "EffectBuffIds", "EffectSwap", "EffectBuffDurationType")},
+                "groups": {"Effect": ["EffectDotBurn", "EffectDotStress", "EffectOnHit", "EffectOnMiss", "EffectApplyOnce",
+                                      "EffectQueue", "EffectBuffIds", "EffectSwap"]}},
         # 有运行时依据的修好：EffectDotBurn、EffectDotStress 放宽模式多处命中，按指令对齐选中（新字段的解析带着新键名，对齐
         # 没有歧义），新模式保住原来前后两个字段的范围；只有离线依据的不给新值，报需要人工；EffectSwap 的运行时依据给出了
         # 新值，但它的离线检查和 .buff_duration_type 绑在一起，那一项修不了，所以也是需要人工。U1 修复 FB（S4）：Effect 组的
-        # NONE 项（名字、读取前缀、宽度）要人工看
+        # NONE 项（名字、读取前缀、宽度）要人工看。U1 修复 FC：EffectDotBurn、EffectDotStress、EffectOn*、EffectQueue 是只有
+        # 位置型依据的项（DD_POSITIONAL），它们是按指令对齐修好的，留在补丁里（accept 时要确认）；预演 verify 里 EffectBuffIds
+        # 修到 0x3D0 后和没修的 EffectSwap（需要人工，值还是旧的 0x3E0）重叠，重叠记在 EffectSwap 上（repair.reconcile 的规则）
         repair={"exit": 1, "status": {**{name: "repaired" for name in (
             "EffectDotBurn", "EffectDotStress", "EffectOnHit", "EffectOnMiss", "EffectApplyOnce", "EffectQueue", "EffectBuffIds")},
             **{name: "manual" for name in (
@@ -691,7 +812,10 @@ SAMPLES = [
         verify={"exit": 1, "failures": {(name, "optional") for name in (
             "BuffGroupAdd", "BuffBurnDecay", "BuffRemoveByGuid", "BuffEntrySize", "BuffEntryInstance", "BuffInstanceSize",
             "InstDuration", "InstRuleFloat", "InstRuleString", "InstRuleHash", "InstAdditional", "InstClearOnRule",
-            "InstRemoveInactive", "InstRemoveBattle")}},
+            "InstRemoveInactive", "InstRemoveBattle")},
+                "groups": {"BuffInstance": ["InstDuration", "InstRemoveInactive", "InstRemoveBattle", "InstRuleFloat", "InstRuleString",
+                                            "InstRuleHash", "InstAdditional", "InstClearOnRule", "BuffInstanceSize"],
+                           "BuffGroupEntry": ["BuffEntryInstance", "BuffEntrySize"]}},
         # InstRemoveInactive、InstRemoveBattle 按指令对齐找回原来的复制（新字段的复制是 64 位的，和相邻的 8/32 位复制形状不同，
         # 对齐没有歧义），值不变、模式重新生成（保住原来的范围，新界标是新字段的复制）。U1 修复 FB（S4）：Instance 组、GroupEntry
         # 组的 NONE 项和 BuffGroupAdd 的原型项要人工看
@@ -699,7 +823,9 @@ SAMPLES = [
             "BuffGroupAdd", "BuffBurnDecay", "BuffRemoveByGuid", "BuffEntrySize", "BuffEntryInstance", "BuffInstanceSize",
             "InstDuration", "InstRuleFloat", "InstRuleString", "InstRuleHash", "InstAdditional", "InstClearOnRule",
             "InstRemoveInactive", "InstRemoveBattle")},
-            **{name: "manual" for name in INSTANCE_NONE + ("BuffEntryGuid", "BuffGuidSize", "ProtoBuffGroupAdd")}}}),
+            # U1 修复 FC：没修的位置型项（值没变、依据照样成立）同组有变化时改成需要人工
+            **{name: "manual" for name in INSTANCE_NONE + ("BuffEntryGuid", "BuffGuidSize", "ProtoBuffGroupAdd")
+               + tuple(n for n in INST_POSITIONAL if n not in ("InstRemoveInactive", "InstRemoveBattle", "InstRuleString"))}}}),
     Sample(
         "inst44", "结构偏移整体变化",
         "Buff::Instance 在 sub_type（char[64]，到 0x44）后面插入一个 int（审核 A 的 B1 反例 1）：[0x44, 0x152) 的字段后移 4，"
@@ -708,13 +834,16 @@ SAMPLES = [
         "只改了清单依据涉及的函数，游戏里其他访问 Instance 的代码没有类型信息、认不全",
         build_inst44,
         # 收紧后的依据：0x44 之后被挪动的字段全部判不成立（运行时也能发现）；BuffEntryInstance 的依据 rel 是 InstDuration，跟着不成立
-        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED}},
+        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED},
+                "groups": {"BuffInstance": [n for n in INST_MOVED], "BuffGroupEntry": ["BuffEntryInstance"]}},
         # 修对的：BuffRuleActive、构造函数、BuffDurationUpkeep 里只是位移变了的（位置核对对上）、和一串 int 复制隔着别的形状的
         # 复制（对齐没有歧义）；只靠一串 int 复制的四项（InstSubHash、InstAmount、InstSource、InstSourceData）放宽的模式唯一命中
         # 但对齐有歧义（插入的一对和相邻的同形状），按 B1 报需要人工（这次放宽的模式恰好命中了对的字段，但在要读的字段之后
-        # 插入时它会命中后一个字段，工具分不出这两种情况）；Instance 组的 NONE 项要人工看（S4）
+        # 插入时它会命中后一个字段，工具分不出这两种情况）；Instance 组的 NONE 项要人工看（S4）。U1 修复 FC：没修的位置型项
+        # InstSubType 同组有变化时改成需要人工；修好的位置型项（InstId 等）留在补丁里。预演 verify 里修好的 InstDurationType（0x54）
+        # 和需要人工、值还是旧的 InstSource（0x54）重叠，重叠记在 InstSource 上
         repair={"exit": 1, "status": {**{name: "repaired" for name in INST_MOVED if name not in INST_RUN_ONLY},
-                                      **{name: "manual" for name in INST_RUN_ONLY + INSTANCE_NONE}}}),
+                                      **{name: "manual" for name in INST_RUN_ONLY + INSTANCE_NONE + ("InstSubType",)}}}),
     Sample(
         "inst_remove44", "结构偏移整体变化",
         "Buff::Instance 删掉 sub_hash（+0x44 的 int，审核 A 的 B1 反例 2）：[0x48, 0x152) 的字段前移 4，大小不变；复制构造的一串"
@@ -722,11 +851,12 @@ SAMPLES = [
         "在新版本里没有对应的字段，任何值都是错的",
         "同 inst44；BuffGroupAdd 栈上副本的访问没改（审核的原脚本也没改）",
         build_inst_remove44,
-        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED}},
+        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED},
+                "groups": {"BuffInstance": [n for n in INST_MOVED], "BuffGroupEntry": ["BuffEntryInstance"]}},
         # InstSubHash 的复制被删掉了：放宽的模式不命中、对齐里这条指令不在匹配块里，报需要人工（真值是「不存在」，给出任何值都
         # 算错）；其余同 inst44
         repair={"exit": 1, "status": {**{name: "repaired" for name in INST_MOVED if name not in INST_RUN_ONLY},
-                                      **{name: "manual" for name in INST_RUN_ONLY + INSTANCE_NONE}}}),
+                                      **{name: "manual" for name in INST_RUN_ONLY + INSTANCE_NONE + ("InstSubType",)}}}),
     Sample(
         "twin_callers", "多处命中",
         "EffectLookup 多出一份完全相同的副本，而且两份都有调用者：模板的两个实例化（或者 /OPT:ICF 关掉后没合并的两个相同函数），"
@@ -738,6 +868,80 @@ SAMPLES = [
         verify={"exit": 1, "failures": {("EffectLookup", "optional"), ("SkillEffects", "optional")}},
         # 两份指纹相同、都有调用者、调用关系对称：不能挑一个，报需要人工
         repair={"exit": 1, "status": {"EffectLookup": "manual", "SkillEffects": "manual"}}),
+    Sample(
+        "getter5", "虚表槽位变化",
+        f"审核 B 的阻断 1：Actor 基类在第 {GETTER_INSERT} 个虚函数的位置加了一个虚函数，Hero、Monster 的覆盖都是取一个 int 字段的叶函数"
+        "（mov eax,[rcx+X]; ret，和槽 5 原来的 GetId 形状相同），两张虚表在第 5 槽插入、后面整体后移一槽。HeroId、MonsterGuid 的值"
+        "不变（GetId 挪到了槽 6），槽号类的项 +1",
+        "表的大小没变（去掉了最后一槽）；新函数放在 .text 的空隙里；按槽号调用虚函数的游戏代码没有跟着改",
+        build_getter5,
+        # 槽 5 及以后整体后移：按固定槽号取函数的依据不成立（槽里是别的函数），HeroId、MonsterGuid 的依据读到新 getter 的位移
+        # （值不符，optional）；VtSlotHeal 的依据 0 在槽 51（现在是伤害函数）照样成立，槽里的函数和基线不同，判误绑定
+        verify={"exit": 2, "failures": {("VtSlotHeal", "misbind")} | {(name, "optional") for name in (
+            "HeroId", "MonsterGuid", "HeroClass", "MonsterClass", "ActorHp", "ActorStress", "ActorMaxHpStat", "ActorMaxHpMask",
+            "ActorBuffGroup", "ActorNextGuid", "StdFunctionSize", "StdFunctionImpl", "StdFuncImplVtableSlots", "DamageEpsilonBits")
+            + ACTOR_SLOT_GROUP},
+                "groups": {"ActorVtableSlots": list(ACTOR_SLOT_GROUP),
+                           "ActorStruct": ["ActorHp", "ActorStress", "ActorMaxHpStat", "ActorMaxHpMask", "ActorBuffGroup",
+                                           "ActorNextGuid", "HeroId", "MonsterGuid", "HeroClass", "MonsterClass"],
+                           "StdFunction": ["StdFunctionSize", "StdFunctionImpl", "StdFuncImplVtableSlots"]}},
+        # 审核 B 的阻断 1 要的结论：HeroId、MonsterGuid 不能给出「模式命中，值变了」的高可信度修复。槽 5 里是形状相同的叶函数，
+        # 整张虚表和基线比平移了（position.table_status），读到的值不当作字段变化，报需要人工。槽号类的项按依据搜索（槽里的
+        # 函数要和基线里的是同一个）修到 +1；槽 13、14 里换了函数的 ActorBuffGroup、ActorNextGuid、StdFunction* 和别的按固定
+        # 槽号取函数的项不在换了的函数里重新找，报需要人工；虚表槽组的原型项、Actor 组的宽度项按同组升级报需要人工
+        repair={"exit": 1, "status": {**{name: "repaired" for name in ACTOR_SLOT_GROUP},
+                                      **{name: "manual" for name in (
+                                          "HeroId", "MonsterGuid", "HeroClass", "MonsterClass", "ActorHp", "ActorStress",
+                                          "ActorMaxHpStat", "ActorMaxHpMask", "ActorBuffGroup", "ActorNextGuid", "StdFunctionSize",
+                                          "StdFunctionImpl", "StdFuncImplVtableSlots", "DamageEpsilonBits", "ActorFloatSize",
+                                          "ActorIdSize", "ProtoStdFuncDoCall") + ACTOR_SLOT_PROTOS}},
+                # 结论要来自 layoutfix 的佐证规则（位置无法确认、没有佐证），不能只靠预演 verify 补救
+                "reasons": {name: "同一项没有位置确认过的依据给出同样的值" for name in ("HeroId", "MonsterGuid")}}),
+    Sample(
+        "inst_swap_amt_dur", "字段换序",
+        "审核 B 的阻断 2：Buff::Instance 的 amount（0x48）和 duration（0x4C）在源码里换了顺序。复制构造按偏移逐个复制、字节不变，"
+        "构造函数的 qword 清零拆成两个 dword、duration 的 -1 写到 0x48，BuffRuleActive、BuffDurationUpkeep、BuffGroupAdd 里的访问"
+        "互换。真值：InstAmount 0x4C、InstDuration 0x48",
+        "只改了清单依据涉及的函数；游戏里其他访问 amount、duration 的代码没有类型信息、认不全",
+        build_inst_swap_amt_dur,
+        # InstAmount 的依据（复制串）照样成立、值是错的（应修 4 的局限）；InstDuration 的两条依据读到 0x48、值不符；离线检查
+        # instance_ctor_defaults 管着 InstDuration、InstDurationType 两项，跟着不过。组级结论：BuffInstance 组整组不成立，
+        # InstAmount 是 group 类失效（运行时同样整组停用，错值不会被用到）
+        verify={"exit": 1, "failures": {(name, "optional") for name in ("InstDuration", "InstDurationType", "BuffEntryInstance")},
+                "groups": {"BuffInstance": ["InstDuration"], "BuffGroupEntry": ["BuffEntryInstance"]}},
+        # 审核 B 的阻断 2 要的结论：repair 不能把 InstDuration 修到 InstAmount 的偏移上还判通过。InstDuration 按语义依据修到
+        # 0x48，预演 verify 报它和没动的 InstAmount（0x48）重叠，两项都改成需要人工；InstDurationType 的离线检查、
+        # BuffEntryInstance（rel 是 InstDuration）在预演里仍不过，需要人工；Instance 组其余位置型项和 NONE 项、GroupEntry 组的
+        # NONE 项按同组升级需要人工
+        repair={"exit": 1, "status": {name: "manual" for name in (
+            "InstDuration", "InstDurationType", "BuffEntryInstance", "BuffEntryGuid", "BuffGuidSize") + INSTANCE_NONE
+            + INST_POSITIONAL},
+                "reasons": {"InstDuration": "字段重叠", "InstAmount": "只有位置型的运行时依据"}}),
+    Sample(
+        "result_ptr8", "对象插入字段",
+        "审核 B 的阻断 3：ApplyEffect 的结果对象在 +8 插入一个指针，vector 移到 +0x10，对象变成 0x28 字节；函数开头的整段清零多一条"
+        " mov [rcx+20h],rdx。真值：EffectApplyResultGuids 0x10、EffectApplyResultSize 0x28",
+        "只改了清零这一段（依据只看这一段）；真实更新里调用方的栈缓冲、后面对 vector 的访问也会跟着变",
+        build_result_ptr8,
+        # 两条依据都带着清零之后的界标（mov dword ptr [rbp+..],1），清零多一条时不成立（运行时也能发现，effect_apply 停用）；
+        # 两项同组，整组不成立
+        verify={"exit": 1, "failures": {("EffectApplyResultGuids", "optional"), ("EffectApplyResultSize", "optional")},
+                "groups": {"EffectApplyResult": ["EffectApplyResultGuids", "EffectApplyResultSize"]}},
+        # 审核 B 的阻断 3 要的结论：不能判通过、不能修成 0x8。放宽的模式在清零那一串里对不齐（插入的一条和相邻的同形状），
+        # 两项需要人工
+        repair={"exit": 1, "status": {"EffectApplyResultGuids": "manual", "EffectApplyResultSize": "manual"}}),
+    Sample(
+        "result_tail_flag", "对象插入字段",
+        "审核 C 的阻断 2：ApplyEffect 的结果对象在 vector 之后加一个没有默认初始化的 bool，对象变成 0x28 字节；构造时不清零，"
+        "ApplyEffect 返回前写 mov byte ptr [rax+20h],1。真值：EffectApplyResultSize 0x28",
+        "只改了 ApplyEffect（原地重排，下一个函数之前的填充放得下）；真实更新里调用方的栈缓冲也会跟着变",
+        build_result_tail_flag,
+        # 清零那一段一个字节都没变，EffectApplyResultGuids 的依据照样成立；EffectApplyResultSize 退回 NONE（U1 修复 FE），verify
+        # 看不到它，所以 verify、repair 都是 0。要的结论在 confirm：accept 的确认清单要列出它（每次都要确认），而且关联函数里的
+        # 指令给不出 0x20 这个大小（U1 修复 FF 的 selftest confirm 一步穷举）
+        verify={"exit": 0, "failures": set()},
+        repair={"exit": 0, "status": {}},
+        confirm=("EffectApplyResultSize",)),
 ]
 
 

@@ -17,10 +17,11 @@
 - **非侵入式加载**：不修改 `Darkest.exe`，不触碰游戏核心逻辑，兼容 Steam 正版与离线版。 
 - **全渠道扫描**：自动识别并递归扫描本地 `mods` 文件夹与 Steam 创意工坊目录 (`262060`) 下的所有 `.dll` 文件。 
 - **智能排除机制**：内置原生库排除名单（如 `SDL2.dll`, `fmod.dll` 等），自动跳过游戏自带的运行库，避免加载架构冲突。 
-- **可视化配置面板**：附带独立 GUI 工具，自动解析 MOD 名称（读取 `project.xml` / `project.json`）与 DLL 名称，支持一键勾选控制加载。 
+- **可视化配置面板**：附带独立 GUI 工具，自动解析 MOD 名称（读取 `project.xml` / `project.json`）与 DLL 名称，支持一键勾选控制加载。新检测到的 DLL **默认不勾选、不会加载**，必须在 GUI 中勾选并保存（或从 GUI 启动游戏）后才生效；`mods\DD Mod Lib` 中的预制 DLL 不受此限制。 
 - **完善的日志系统**：自动记录加载过程至 `<游戏根目录>\DDModLoader\log\DDModLoader.log`，可配合 DebugView 实时排查 MOD 崩溃或依赖缺失问题。 
 - **自动备份与快捷启动**：安装器自动备份原始文件，GUI 支持一键拉起 Steam 版或离线版游戏。 
 - **预制功能**：`mods\DD Mod Lib` 中的 DLL 最先加载且始终启用，详见下方“预制功能”。 
+- **加载器版本标识**：主菜单左上角在游戏版本下面显示加载器版本，格式为“构建日期.当日构建次数”（如 `2026.12.5.1`）。 
 - **同名 DLL 去重**：`mods\DD Mod Lib` 中的 DLL 加载成功后，其他目录的同名 DLL（不区分大小写）不再加载，兼容仍在使用独立版的创意工坊玩家；前置版本加载失败时仍会加载其他目录的版本。GUI 同样不列出这些副本。  
 
 ## 实现原理  
@@ -64,8 +65,8 @@
 1. 前往 Releases 页面下载最新的安装包。 
 2. 运行安装包，安装程序会自动探测 Steam 游戏目录。确认路径后点击安装。 
 3. 安装完成后，桌面会生成“DDModLoader 配置工具”快捷方式。 
-4. 打开配置工具，列表会自动展示所有检测到的 MOD DLL。勾选你想加载的 MOD，取消勾选不想加载的，点击保存。 
-5. 点击“从 Steam 启动”或“启动离线版”进入游戏即可生效。  
+4. 打开配置工具，列表会自动展示所有检测到的 MOD DLL。新订阅的 DLL 默认是未勾选状态，不会加载；勾选你想加载的 MOD，取消勾选不想加载的，点击保存。 
+5. 点击“从 Steam 启动”或“启动离线版”进入游戏即可生效；从 GUI 启动也会自动保存当前的勾选状态。  
 
 ## 关于杀毒软件误报  
 由于本程序采用了 DLL 代理技术，且使用 `LoadLibrary` 动态加载其他 DLL，这种行为特征与部分恶意软件极为相似。
@@ -101,9 +102,10 @@ By proxying `dbghelp.dll` at a low level, this project safely loads custom mod D
 - **Non-invasive loading**: Does not modify `Darkest.exe` and does not touch the game's core logic. Compatible with both the Steam retail version and offline versions.
 - **Full-channel scanning**: Automatically detects and recursively scans every `.dll` file in the local `mods` folder and the Steam Workshop directory (`262060`).
 - **Smart exclusion mechanism**: A built-in native library exclusion list (e.g. `SDL2.dll`, `fmod.dll`) automatically skips the game's bundled runtime libraries to avoid loading architecture conflicts.
-- **Visual configuration panel**: Comes with a standalone GUI tool that automatically parses mod names (by reading `project.xml` / `project.json`) and DLL names, and supports one-click checkbox control over loading.
+- **Visual configuration panel**: Comes with a standalone GUI tool that automatically parses mod names (by reading `project.xml` / `project.json`) and DLL names, and supports one-click checkbox control over loading. Newly detected DLLs are **unchecked and not loaded by default**; they only run after you check them in the GUI and save (or launch the game from the GUI). DLLs in `mods\DD Mod Lib` are unaffected.
 - **Complete logging system**: Automatically records the loading process to `DDModLoader.log`; works with DebugView for real-time troubleshooting of mod crashes or missing dependencies.
 - **Automatic backup and quick launch**: The installer automatically backs up the original files, and the GUI can launch either the Steam version or the offline version with a single click.
+- **Loader version badge**: The main menu shows the loader version under the game version as `build-date.build-number-of-the-day` (for example `2026.12.5.1`).
 
 ## How It Works
 This project leverages Windows DLL proxying (Proxy / Side-loading):
@@ -118,8 +120,8 @@ This project leverages Windows DLL proxying (Proxy / Side-loading):
 1. Go to the Releases page and download the latest installer.
 2. Run the installer; it will automatically detect the Steam game directory. Confirm the path and click Install.
 3. After installation, a "DDModLoader Configuration Tool" shortcut is created on the desktop.
-4. Open the configuration tool — the list automatically shows every detected mod DLL. Check the mods you want to load, uncheck the ones you don't, and click Save.
-5. Click "Launch from Steam" or "Launch Offline Version" to start the game, and the changes take effect.
+4. Open the configuration tool — the list automatically shows every detected mod DLL. Newly subscribed DLLs start unchecked and are not loaded; check the mods you want to load, uncheck the ones you don't, and click Save.
+5. Click "Launch from Steam" or "Launch Offline Version" to start the game, and the changes take effect. Launching from the GUI also saves the current checkbox state automatically.
 
 ## About Antivirus False Positives
 Because this program uses DLL proxying and relies on `LoadLibrary` to dynamically load other DLLs, this behavior pattern closely resembles that of certain malware.
