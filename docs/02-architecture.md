@@ -75,7 +75,7 @@ ABI 版本是 `major.minor`，主版本不同拒绝，插件的次版本高于 `
 
 | 服务 | 内容 | 状态 |
 | --- | --- | --- |
-| `log` | 按插件分文件的日志，放在 `DDModLoader\log\` | P1 完成 |
+| `log` | 按插件分文件的日志，放在 `DDModLoader\log\`；WARN/ERROR 另汇聚到 `DDModLoader.log` | P1 完成，诊断汇聚扩充 |
 | `task` | 主线程任务队列、延时 | P1 完成 |
 | `lifecycle` | 阶段回调 | P1 完成 |
 | `hook` | 仲裁后的 hook 安装，见下节 | P1 完成 |
@@ -87,6 +87,17 @@ ABI 版本是 `major.minor`，主版本不同拒绝，插件的次版本高于 `
 | `campaign` | 回合外系统 | P5 |
 | `spine` | 动画控制 | P6 |
 | `message` | 插件间消息 | 未排期 |
+
+### 诊断日志
+
+`DDModLoader.log` 是排错入口，不再只是加载器的流水账：
+
+- 格式为 `[年-月-日 时:分:秒.毫秒] [级别] [模块] 正文`，级别有 `INFO` / `WARN ` / `ERROR`。老调用点的 `[DDCore]`、`[版本]` 前缀由 `common/diag_text.h` 拆成模块标签，新增日志点显式传模块名。
+- 每次启动把旧文件改名为 `DDModLoader.prev.log` 再追加写，避免崩溃后重启丢掉现场；日志目录不可写时依次退回 `%LOCALAPPDATA%\DDModLoader` 和系统临时目录。
+- `LoadLibrary` 失败时给出错误码的系统描述、常见原因提示、PE 头检查（位数、损坏）和 `ERROR_MOD_NOT_FOUND` 时导入表里找不到的 DLL。这些诊断只读文件，不执行 DLL。
+- 早期 hook、版本 hook、加载 DDCore 的 SEH 捕获记录异常码、异常地址和所在模块 + 偏移；游戏触发 `MiniDumpWriteDump` 时也记一条，包含 dump 路径。所有 SEH 都只记录、不改变游戏原有的异常处理。
+- DDCore 和插件经 `LogFile::Write` 写的 WARN/ERROR 同步进这份日志，带来源模块；单次运行最多汇聚 200 条，超出后指向 `DDCore.log` 和各插件自己的日志，避免刷爆。
+- 加载线程结束时输出成功/失败/未启用数量及失败清单，退出时输出早期 hook、版本 hook、DDCore 状态的总结。
 
 ## combat 服务
 

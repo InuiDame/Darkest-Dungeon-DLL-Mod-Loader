@@ -2025,6 +2025,7 @@ void LoadPlugins(const std::vector<PluginCandidate>& candidates)
         record->loadProc = loadProc;
         record->deps = std::move(validateCall.deps);
         record->log.Open(c.logDir + L"\\" + ToWide(name) + L".log");
+        record->log.SetSource(name);
         record->log.Write(DD_LOG_INFO, "日志开始，DDCore " + std::string(kCoreVersion) + "，运行标识 " + c.runId + "，插件路径 " + utf8Path);
 
         auto* raw = record.get();

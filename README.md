@@ -18,7 +18,7 @@
 - **全渠道扫描**：自动识别并递归扫描本地 `mods` 文件夹与 Steam 创意工坊目录 (`262060`) 下的所有 `.dll` 文件。 
 - **智能排除机制**：内置原生库排除名单（如 `SDL2.dll`, `fmod.dll` 等），自动跳过游戏自带的运行库，避免加载架构冲突。 
 - **可视化配置面板**：附带独立 GUI 工具，自动解析 MOD 名称（读取 `project.xml` / `project.json`）与 DLL 名称，支持一键勾选控制加载。新检测到的 DLL **默认不勾选、不会加载**，必须在 GUI 中勾选并保存（或从 GUI 启动游戏）后才生效；`mods\DD Mod Lib` 中的预制 DLL 不受此限制。 
-- **完善的日志系统**：自动记录加载过程至 `<游戏根目录>\DDModLoader\log\DDModLoader.log`，可配合 DebugView 实时排查 MOD 崩溃或依赖缺失问题。 
+- **统一诊断日志**：`<游戏根目录>\DDModLoader\log\DDModLoader.log` 记录加载器、DDCore 与各插件的错误，每行带时间、级别和模块；DLL 加载失败会写明错误码含义和缺失的依赖，崩溃时记录异常码与所在模块。每次启动把上一次的日志留为 `DDModLoader.prev.log`。也可配合 DebugView 实时查看。
 - **自动备份与快捷启动**：安装器自动备份原始文件，GUI 支持一键拉起 Steam 版或离线版游戏。 
 - **预制功能**：`mods\DD Mod Lib` 中的 DLL 最先加载且始终启用，详见下方“预制功能”。 
 - **加载器版本标识**：主菜单左上角在游戏版本下面显示加载器版本，格式为“构建日期.当日构建次数”（如 `2026.12.5.1`）。 
@@ -42,7 +42,8 @@
 | `cfg\extra_mods.cfg` | 额外 MOD 目录，每行一个绝对路径 |
 | `cfg\DeathBlowCap.cfg`、`cfg\ProtectionCap.cfg`、`cfg\hero_aura.cfg` | 预制功能的配置，重新安装时保留 |
 | `ini\gui.ini` | 配置工具的游戏目录和视图设置，位于配置工具所在目录 |
-| `log\DDModLoader.log` | 加载器日志，无法写入时退回 `%LOCALAPPDATA%\DDModLoader` 或系统临时目录 |
+| `log\DDModLoader.log` | 统一诊断日志（加载器 + DDCore/插件的 WARN/ERROR），无法写入时退回 `%LOCALAPPDATA%\DDModLoader` 或系统临时目录 |
+| `log\DDModLoader.prev.log` | 上一次运行的日志，重启游戏后仍可查看崩溃现场 |
 | `log\<插件名>.log` | 预制功能的日志 |
 
 从旧版本升级时，安装程序会把原来位于游戏根目录和 `%LOCALAPPDATA%\DDModLoader` 的配置迁移过来。  
@@ -103,7 +104,7 @@ By proxying `dbghelp.dll` at a low level, this project safely loads custom mod D
 - **Full-channel scanning**: Automatically detects and recursively scans every `.dll` file in the local `mods` folder and the Steam Workshop directory (`262060`).
 - **Smart exclusion mechanism**: A built-in native library exclusion list (e.g. `SDL2.dll`, `fmod.dll`) automatically skips the game's bundled runtime libraries to avoid loading architecture conflicts.
 - **Visual configuration panel**: Comes with a standalone GUI tool that automatically parses mod names (by reading `project.xml` / `project.json`) and DLL names, and supports one-click checkbox control over loading. Newly detected DLLs are **unchecked and not loaded by default**; they only run after you check them in the GUI and save (or launch the game from the GUI). DLLs in `mods\DD Mod Lib` are unaffected.
-- **Complete logging system**: Automatically records the loading process to `DDModLoader.log`; works with DebugView for real-time troubleshooting of mod crashes or missing dependencies.
+- **Unified diagnostic log**: `DDModLoader.log` collects errors from the loader, DDCore, and plugins, with a timestamp, severity, and module name on every line. A failed DLL load reports the decoded error and any missing imports; a crash records the exception code and the module it happened in. The previous run is kept as `DDModLoader.prev.log`. DebugView works too.
 - **Automatic backup and quick launch**: The installer automatically backs up the original files, and the GUI can launch either the Steam version or the offline version with a single click.
 - **Loader version badge**: The main menu shows the loader version under the game version as `build-date.build-number-of-the-day` (for example `2026.12.5.1`).
 

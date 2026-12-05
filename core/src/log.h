@@ -19,6 +19,8 @@ public:
     LogFile& operator=(const LogFile&) = delete;
 
     bool Open(const std::wstring& path);
+    // 汇聚到 DDModLoader.log 时显示的来源（DDCore 或插件名）。
+    void SetSource(std::string source);
     void Write(int level, std::string_view message);
 
 private:

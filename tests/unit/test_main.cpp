@@ -5,6 +5,7 @@
 // 运行：xmake build dd_core_tests && xmake run dd_core_tests [DLL 目录]
 // 给出 DLL 目录时额外校验真实构建出来的 DLL 的协议判定。
 
+#include "../../common/diag_text.h"
 #include "../../common/dll_config.h"
 #include "../../common/pattern.h"
 #include "../../common/pe_exports.h"
@@ -3762,11 +3763,74 @@ static void TestDllConfig()
     CHECK(!listed);
 }
 
+static void TestDiagText()
+{
+    std::wstring module;
+    std::wstring text;
+    dd::common::SplitLogTag(L"[DDCore] 早期 hook 已安装", module, text, L"加载器");
+    CHECK(module == L"DDCore" && text == L"早期 hook 已安装");
+    dd::common::SplitLogTag(L"普通消息", module, text, L"加载器");
+    CHECK(module == L"加载器" && text == L"普通消息");
+    dd::common::SplitLogTag(L"[残缺", module, text, L"加载器");
+    CHECK(module == L"加载器" && text == L"[残缺");
+    dd::common::SplitLogTag(L"[版本]没有空格", module, text, L"加载器");
+    CHECK(module == L"加载器");
+
+    CHECK(std::wstring(dd::common::LoadErrorHint(2)) == L"文件不存在");
+    CHECK(std::wstring(dd::common::LoadErrorHint(126)).find(L"依赖") != std::wstring::npos);
+    CHECK(std::wstring(dd::common::LoadErrorHint(193)).find(L"64 位") != std::wstring::npos);
+    CHECK(std::wstring(dd::common::LoadErrorHint(9999)).empty());
+
+    wchar_t tempDir[MAX_PATH] = {};
+    CHECK(GetTempPathW(MAX_PATH, tempDir) > 0);
+    const std::wstring base = std::wstring(tempDir) + L"dd_diag_test_" +
+        std::to_wstring(GetCurrentProcessId());
+    const std::wstring good = base + L"_good.dll";
+    const std::wstring badMagic = base + L"_magic.dll";
+    const std::wstring x86 = base + L"_x86.dll";
+
+    std::vector<unsigned char> bytes(0x100, 0);
+    bytes[0] = L'M';
+    bytes[1] = L'Z';
+    bytes[0x3c] = 0x80;
+    bytes[0x80] = L'P';
+    bytes[0x81] = L'E';
+    bytes[0x84] = 0x64;
+    bytes[0x85] = 0x86;  // IMAGE_FILE_MACHINE_AMD64
+    auto write = [&](const std::wstring& path, const std::vector<unsigned char>& data) {
+        FILE* file = nullptr;
+        if (_wfopen_s(&file, path.c_str(), L"wb") != 0 || !file) return false;
+        const bool ok = std::fwrite(data.data(), 1, data.size(), file) == data.size();
+        std::fclose(file);
+        return ok;
+    };
+    CHECK(write(good, bytes));
+    CHECK(dd::common::CheckPeHeader(good).empty());
+
+    auto magicBroken = bytes;
+    magicBroken[0] = L'X';
+    CHECK(write(badMagic, magicBroken));
+    CHECK(dd::common::CheckPeHeader(badMagic).find(L"MZ") != std::wstring::npos);
+
+    auto x86Bytes = bytes;
+    x86Bytes[0x84] = 0x4c;
+    x86Bytes[0x85] = 0x01;  // IMAGE_FILE_MACHINE_I386
+    CHECK(write(x86, x86Bytes));
+    CHECK(dd::common::CheckPeHeader(x86).find(L"不是 x64 DLL") != std::wstring::npos);
+
+    CHECK(dd::common::CheckPeHeader(base + L"_missing.dll").find(L"打不开文件") != std::wstring::npos);
+    CHECK(_wremove(good.c_str()) == 0);
+    CHECK(_wremove(badMagic.c_str()) == 0);
+    CHECK(_wremove(x86.c_str()) == 0);
+}
+
 int main(int argc, char** argv)
 {
     SetConsoleOutputCP(CP_UTF8);
     std::printf("== DLL 启用配置\n");
     TestDllConfig();
+    std::printf("== 日志诊断文本\n");
+    TestDiagText();
     std::printf("== 依赖排序\n");
     TestDeps();
     std::printf("== ABI 协商\n");

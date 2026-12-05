@@ -72,26 +72,26 @@ static bool Install(const std::wstring& gameRoot, const std::wstring& binDir) {
     const std::uint8_t* text = nullptr;
     std::size_t textSize = 0;
     if (!dd::common::ModuleTextSection(exe, &text, &textSize)) {
-        Log(L"[DDCore] 无法定位 Darkest.exe 的 .text 节，新协议功能不可用");
+        LogError(L"DDCore", L"无法定位 Darkest.exe 的 .text 节，新协议功能不可用");
         return false;
     }
 
     std::vector<int> pattern;
     if (!dd::common::ParsePattern(kPattern_CreateAppSystems, pattern)) {
-        Log(L"[DDCore] 特征码格式错误，新协议功能不可用");
+        LogError(L"DDCore", L"特征码格式错误，新协议功能不可用");
         return false;
     }
     const std::uint8_t* hit = nullptr;
     const std::size_t hits = dd::common::ScanPattern(text, textSize, pattern, &hit);
     if (hits != 1) {
-        Log(L"[DDCore] 特征码 CreateAppSystems 未唯一命中（命中 " + std::to_wstring(hits) +
+        LogError(L"DDCore", L"特征码 CreateAppSystems 未唯一命中（命中 " + std::to_wstring(hits) +
             L" 次），不安装早期 hook，DDCore 不启动，新协议插件不可用；旧式 DLL 照常加载");
         return false;
     }
 
     auto* target = const_cast<std::uint8_t*>(hit);
     if (!IsFunctionEntry(target)) {
-        Log(L"[DDCore] 特征码 CreateAppSystems 命中的位置不是函数入口，不安装早期 hook，DDCore 不启动，新协议插件不可用；旧式 DLL 照常加载");
+        LogError(L"DDCore", L"特征码 CreateAppSystems 命中的位置不是函数入口，不安装早期 hook，DDCore 不启动，新协议插件不可用；旧式 DLL 照常加载");
         return false;
     }
 
@@ -103,13 +103,13 @@ static bool Install(const std::wstring& gameRoot, const std::wstring& binDir) {
         entryOk = entry[i] >= 0 && target[i] == static_cast<std::uint8_t>(entry[i]);
     }
     if (!entryOk) {
-        Log(L"[DDCore] CreateAppSystems 入口字节不符，不安装早期 hook");
+        LogError(L"DDCore", L"CreateAppSystems 入口字节不符，不安装早期 hook");
         return false;
     }
 
     auto* page = AllocNear(reinterpret_cast<std::uintptr_t>(target), 0x1000);
     if (!page) {
-        Log(L"[DDCore] 无法在 Darkest.exe 附近分配跳板页，不安装早期 hook");
+        LogError(L"DDCore", L"无法在 Darkest.exe 附近分配跳板页，不安装早期 hook");
         return false;
     }
 
@@ -135,7 +135,7 @@ static bool Install(const std::wstring& gameRoot, const std::wstring& binDir) {
 
     DWORD old = 0;
     if (!VirtualProtect(target, steal, PAGE_EXECUTE_READWRITE, &old)) {
-        Log(L"[DDCore] VirtualProtect 失败，不安装早期 hook");
+        LogError(L"DDCore", L"VirtualProtect 失败（" + FormatWinError(GetLastError()) + L"），不安装早期 hook");
         return false;
     }
     const auto rel = static_cast<std::int32_t>(
@@ -154,7 +154,8 @@ static bool Install(const std::wstring& gameRoot, const std::wstring& binDir) {
 static bool InstallGuarded(const std::wstring& gameRoot, const std::wstring& binDir) {
     __try {
         return Install(gameRoot, binDir);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
+        LogException(DD_ERROR, L"DDCore", L"安装早期 hook", g_lastException);
         return false;
     }
 }
@@ -169,6 +170,9 @@ struct BootOutcome {
 };
 
 static void LoadCoreRaw(const wchar_t* path, BootOutcome& outcome, const dd::common::CoreBootInfo& info) {
+    bool missingBoot = false;
+    bool missingAfter = false;
+    // __try 里只放不需要 C++ 析构的操作；日志在块外写，避免 C2712。
     __try {
         // 插件在 mods\DD Mod Lib 下，用 ALTERED_SEARCH_PATH 从那里解析依赖
         HMODULE core = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -180,20 +184,27 @@ static void LoadCoreRaw(const wchar_t* path, BootOutcome& outcome, const dd::com
         g_coreBoot = reinterpret_cast<dd::common::CoreBootFn>(GetProcAddress(core, dd::common::kCoreBootExport));
         g_coreAfter = reinterpret_cast<dd::common::CoreAppSystemsCreatedFn>(
             GetProcAddress(core, dd::common::kCoreAppSystemsCreatedExport));
-        if (!g_coreBoot || !g_coreAfter) {
+        missingBoot = g_coreBoot == nullptr;
+        missingAfter = g_coreAfter == nullptr;
+        if (missingBoot || missingAfter) {
             outcome.loadError = ERROR_PROC_NOT_FOUND;
-            return;
+        } else {
+            outcome.result = g_coreBoot(&info);
         }
-        outcome.result = g_coreBoot(&info);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
+        LogException(DD_ERROR, L"DDCore", L"加载并启动 DDCore", g_lastException);
         outcome.crashed = true;
+    }
+    if (missingBoot || missingAfter) {
+        LogErrorRaw(L"DDCore", L"DDCore.dll 缺少导出 DDCore_Boot / DDCore_AppSystemsCreated");
     }
 }
 
 static void AfterCoreRaw(bool* crashed) {
     __try {
         g_coreAfter();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
+        LogException(DD_ERROR, L"DDCore", L"DDCore 的 AppSystemsCreated", g_lastException);
         *crashed = true;
     }
 }
@@ -203,7 +214,7 @@ static void AfterCoreRaw(bool* crashed) {
 // hook 触发时已在主线程，不再受加载器锁约束
 extern "C" void* __fastcall DDEarly_CreateAppSystemsDetour(void* a1) {
     using namespace dd_early;
-    Log(L"[DDCore] CreateAppSystems 命中，线程 " + std::to_wstring(GetCurrentThreadId()) + L"，启动 DDCore");
+    LogInfo(L"DDCore", L"CreateAppSystems 命中，线程 " + std::to_wstring(GetCurrentThreadId()) + L"，启动 DDCore");
 
     const std::wstring path = g_gameRoot + L"\\mods\\DD Mod Lib\\DDCore.dll";
     dd::common::CoreBootInfo info{};
@@ -222,13 +233,20 @@ extern "C" void* __fastcall DDEarly_CreateAppSystemsDetour(void* a1) {
 
     const bool usable = g_coreBoot && g_coreAfter && !outcome.crashed && outcome.result != dd::common::kCoreBootDisabled;
     if (outcome.crashed) {
-        Log(L"[DDCore] DDCore 启动时发生异常，已隔离，游戏继续运行");
+        g_diag.core = L"启动异常（已隔离）";
+        LogError(L"DDCore", L"DDCore 启动时发生异常，已隔离，游戏继续运行");
     } else if (!outcome.core) {
-        Log(L"[DDCore] 未加载 DDCore.dll（错误码 " + std::to_wstring(outcome.loadError) + L"），新协议功能不可用");
+        g_diag.core = L"未加载（" + std::to_wstring(outcome.loadError) + L"）";
+        LogError(L"DDCore", L"未加载 DDCore.dll（" + DescribeLoadFailure(path, outcome.loadError) +
+            L"），新协议功能不可用");
     } else if (!usable) {
-        Log(L"[DDCore] DDCore 启动失败或已停用，游戏继续运行，详情见 DDCore.log");
+        g_diag.core = L"启动失败或停用（" + std::to_wstring(outcome.result) + L"）";
+        LogError(L"DDCore", L"DDCore 启动失败或已停用（Boot 返回 " +
+            std::to_wstring(outcome.result) + L"），游戏继续运行，详情见 DDCore.log");
     } else {
-        Log(outcome.result == dd::common::kCoreBootRunning ? L"[DDCore] DDCore 已启动" : L"[DDCore] DDCore 休眠（没有新协议插件）");
+        g_diag.core = outcome.result == dd::common::kCoreBootRunning ? L"已启动" : L"休眠";
+        LogInfo(L"DDCore", outcome.result == dd::common::kCoreBootRunning
+            ? L"DDCore 已启动" : L"DDCore 休眠（没有新协议插件）");
     }
 
     void* result = g_gate(a1);
@@ -237,7 +255,7 @@ extern "C" void* __fastcall DDEarly_CreateAppSystemsDetour(void* a1) {
         bool crashed = false;
         AfterCoreRaw(&crashed);
         if (crashed) {
-            Log(L"[DDCore] DDCore 的 AppSystemsCreated 发生异常，已隔离");
+            LogError(L"DDCore", L"DDCore 的 AppSystemsCreated 发生异常，已隔离");
         }
     }
     return result;

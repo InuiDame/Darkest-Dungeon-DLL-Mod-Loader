@@ -48,26 +48,26 @@ static bool Install() {
     const std::uint8_t* text = nullptr;
     std::size_t textSize = 0;
     if (!dd::common::ModuleTextSection(exe, &text, &textSize)) {
-        Log(L"[版本] 无法定位 Darkest.exe 的 .text 节，跳过加载器版本号");
+        LogWarn(L"版本", L"无法定位 Darkest.exe 的 .text 节，跳过加载器版本号");
         return false;
     }
 
     std::vector<int> pattern;
     if (!dd::common::ParsePattern(kPattern, pattern)) {
-        Log(L"[版本] 特征码格式错误");
+        LogWarn(L"版本", L"特征码格式错误");
         return false;
     }
     const std::uint8_t* hit = nullptr;
     const std::size_t hits = dd::common::ScanPattern(text, textSize, pattern, &hit);
     if (hits != 1) {
-        Log(L"[版本] 特征码未唯一命中（命中 " + std::to_wstring(hits) + L" 次），跳过加载器版本号");
+        LogWarn(L"版本", L"特征码未唯一命中（命中 " + std::to_wstring(hits) + L" 次），跳过加载器版本号");
         return false;
     }
 
     // 要改的是那一条 E8 call（callSite），不是函数入口。
     auto* callSite = const_cast<std::uint8_t*>(hit + kCallOffset);
     if (callSite[0] != 0xE8) {
-        Log(L"[版本] 目标位置不是 E8 call，跳过加载器版本号");
+        LogWarn(L"版本", L"目标位置不是 E8 call，跳过加载器版本号");
         return false;
     }
     std::int32_t callRel = 0;
@@ -79,13 +79,13 @@ static bool Install() {
         if (target[i] != kEntry[i]) { entryOk = false; break; }
     }
     if (!entryOk) {
-        Log(L"[版本] 格式化函数入口字节不符，跳过加载器版本号");
+        LogWarn(L"版本", L"格式化函数入口字节不符，跳过加载器版本号");
         return false;
     }
 
     auto* page = dd_loader::AllocNear(reinterpret_cast<std::uintptr_t>(target), 0x1000);
     if (!page) {
-        Log(L"[版本] 无法在 Darkest.exe 附近分配跳板页");
+        LogWarn(L"版本", L"无法在 Darkest.exe 附近分配跳板页");
         return false;
     }
 
@@ -111,7 +111,7 @@ static bool Install() {
     // 只改 callSite 的 rel32：E8 rel32 -> page。
     DWORD old = 0;
     if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &old)) {
-        Log(L"[版本] VirtualProtect 失败，不安装加载器版本号");
+        LogWarn(L"版本", L"VirtualProtect 失败（" + FormatWinError(GetLastError()) + L"），不安装加载器版本号");
         return false;
     }
     const auto newRel = static_cast<std::int32_t>(
@@ -130,7 +130,8 @@ static bool Install() {
 static bool InstallGuarded() {
     __try {
         return Install();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
+        LogException(DD_ERROR, L"版本", L"安装版本号 hook", g_lastException);
         return false;
     }
 }
