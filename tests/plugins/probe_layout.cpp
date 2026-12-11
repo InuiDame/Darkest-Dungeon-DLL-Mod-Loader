@@ -15,7 +15,9 @@
 //     启用列表（键名 applied_ugcs_1_0、UGCId 的步长和字段）
 //     名册（Roster::Entry 里内嵌的 Hero、hero id、生命和压力、职业 id、英雄职业的技能表）
 //     Buff 库（键等于 id 的游戏哈希、stat 和 sub_type、标量和 bool 字段、联机 map 的头节点）
-//     effect map（键等于名字的游戏哈希、target、几个 bool 字段、buff_ids 的个数）
+//     Buff 库里位置型字段的区分检查（U1 第四轮修复续 FI）：id 的哈希等于键、id 的哈希字段等于键、sub_type 的哈希等于它的哈希字段，
+//       和游戏本体的 shared/buffs/*.buffs.json 逐项对照 amount、两个 remove_* 标志、sub_type
+//     effect map（键等于名字的游戏哈希、target、几个 bool 字段）
 //     英雄身上的 buff 表（组 guid 小于下一个 guid、互不相同）
 //   地牢里不在战斗中：Battle 的状态是 bs_none（0）
 //   战斗中：怪物职业的技能表
@@ -33,8 +35,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <cstdlib>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -408,6 +413,322 @@ constexpr std::int32_t kStatStress[] = { IndexOf(kEnumStatNames, "stress_dmg_per
 constexpr std::int32_t kStatHeal[] = { IndexOf(kEnumStatNames, "hp_heal_amount"), IndexOf(kEnumStatNames, "hp_heal_percent"),
     IndexOf(kEnumStatNames, "hp_heal_received_percent"), IndexOf(kEnumStatNames, "hp_heal_amount_received") };
 
+// ---- 游戏数据文件（U1 第四轮修复续 FI）：shared/buffs/*.buffs.json，和内存里的 Buff 库逐项对照 ----
+// 只认 Buff 定义用到的 JSON 子集：对象、数组、字符串（转义按 JSON）、数、true/false/null。解析失败时整份文件不用
+struct JValue {
+    enum Kind { Null, Bool, Num, Str, Arr, Obj } kind = Null;
+    bool b = false;
+    double n = 0;
+    std::string s;
+    std::vector<JValue> a;
+    std::vector<std::pair<std::string, JValue>> o;
+    const JValue* Get(const char* key) const
+    {
+        for (const auto& [k, v] : o) {
+            if (k == key) {
+                return &v;
+            }
+        }
+        return nullptr;
+    }
+};
+
+class JParser {
+public:
+    explicit JParser(const std::string& text) : t_(text) {}
+    bool Parse(JValue* out)
+    {
+        return Value(out, 0) && (Ws(), p_ == t_.size());
+    }
+
+private:
+    const std::string& t_;
+    std::size_t p_ = 0;
+    void Ws()
+    {
+        while (p_ < t_.size() && (t_[p_] == ' ' || t_[p_] == '\t' || t_[p_] == '\r' || t_[p_] == '\n')) {
+            ++p_;
+        }
+    }
+    bool Lit(const char* word)
+    {
+        const std::size_t n = std::strlen(word);
+        if (t_.compare(p_, n, word) != 0) {
+            return false;
+        }
+        p_ += n;
+        return true;
+    }
+    bool Str(std::string* out)
+    {
+        if (p_ >= t_.size() || t_[p_] != '"') {
+            return false;
+        }
+        ++p_;
+        while (p_ < t_.size() && t_[p_] != '"') {
+            char c = t_[p_++];
+            if (c == '\\') {
+                if (p_ >= t_.size()) {
+                    return false;
+                }
+                const char e = t_[p_++];
+                if (e == 'u') {
+                    if (p_ + 4 > t_.size()) {
+                        return false;
+                    }
+                    p_ += 4;  // 键名、id 里没有 \u，这里只跳过
+                    c = '?';
+                } else {
+                    c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'b' ? '\b' : e == 'f' ? '\f' : e;
+                }
+            }
+            out->push_back(c);
+        }
+        if (p_ >= t_.size()) {
+            return false;
+        }
+        ++p_;
+        return true;
+    }
+    bool Value(JValue* v, int depth)
+    {
+        Ws();
+        if (p_ >= t_.size() || depth > 32) {
+            return false;
+        }
+        const char c = t_[p_];
+        if (c == '{') {
+            v->kind = JValue::Obj;
+            ++p_;
+            Ws();
+            if (p_ < t_.size() && t_[p_] == '}') {
+                ++p_;
+                return true;
+            }
+            for (;;) {
+                Ws();
+                std::string key;
+                if (!Str(&key)) {
+                    return false;
+                }
+                Ws();
+                if (p_ >= t_.size() || t_[p_++] != ':') {
+                    return false;
+                }
+                v->o.emplace_back(std::move(key), JValue{});
+                if (!Value(&v->o.back().second, depth + 1)) {
+                    return false;
+                }
+                Ws();
+                if (p_ < t_.size() && t_[p_] == ',') {
+                    ++p_;
+                    continue;
+                }
+                return p_ < t_.size() && t_[p_++] == '}';
+            }
+        }
+        if (c == '[') {
+            v->kind = JValue::Arr;
+            ++p_;
+            Ws();
+            if (p_ < t_.size() && t_[p_] == ']') {
+                ++p_;
+                return true;
+            }
+            for (;;) {
+                v->a.emplace_back();
+                if (!Value(&v->a.back(), depth + 1)) {
+                    return false;
+                }
+                Ws();
+                if (p_ < t_.size() && t_[p_] == ',') {
+                    ++p_;
+                    continue;
+                }
+                return p_ < t_.size() && t_[p_++] == ']';
+            }
+        }
+        if (c == '"') {
+            v->kind = JValue::Str;
+            return Str(&v->s);
+        }
+        if (Lit("true") || Lit("false")) {
+            v->kind = JValue::Bool;
+            v->b = t_[p_ - 1] == 'e' && t_[p_ - 2] == 'u';
+            return true;
+        }
+        if (Lit("null")) {
+            return true;
+        }
+        char* end = nullptr;
+        v->n = std::strtod(t_.c_str() + p_, &end);
+        if (end == t_.c_str() + p_) {
+            return false;
+        }
+        v->kind = JValue::Num;
+        p_ = static_cast<std::size_t>(end - t_.c_str());
+        return true;
+    }
+};
+
+// 读一个 *.buffs.json，返回 buffs 数组里的对象；读不了、解析不了时 false
+bool LoadBuffFile(const std::wstring& path, std::vector<JValue>* out)
+{
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) {
+        return false;
+    }
+    std::string text;
+    char chunk[65536];
+    std::size_t n = 0;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        text.append(chunk, n);
+    }
+    std::fclose(f);
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+    JValue root;
+    if (!JParser(text).Parse(&root) || root.kind != JValue::Obj) {
+        return false;
+    }
+    const JValue* buffs = root.Get("buffs");
+    if (!buffs || buffs->kind != JValue::Arr) {
+        return false;
+    }
+    *out = buffs->a;
+    return true;
+}
+
+std::wstring Widen(const std::string& utf8)
+{
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+    std::wstring w(static_cast<std::size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), w.data(), n);
+    }
+    return w;
+}
+
+// 按 id 对照游戏数据和内存里的 Buff 库（U1 第四轮修复续 FI，fh-report 第 3.3 节的位置型项）。数据只取游戏本体的 shared/buffs 下的两份
+// 文件（DLC、Mod 的不读），两份里都有的 id 不比（不知道谁覆盖谁）。Mod 可能覆盖本体的 buff，所以容许少量不符：不符的不超过比较数的 2%。
+// 区分得出的错值：
+//   amount（InstAmount）：偏移换到邻近的 int、哈希、字符串上时读到的 float 和数据几乎都不相等；
+//   remove_if_not_active、remove_on_battle_complete（InstRemoveInactive、InstRemoveBattle）：数据里为 true 的项（本体分别是 1 项、12 项）
+//   全部要读到 1，偏移落在填充（总是 0）上、两个互换时这些项读到 0；为 false 的项按 2% 容许不符；
+//   stat_sub_type（InstSubType）：字符串整段相等。
+// 数据里没有这个键的项不比（游戏取默认值）
+struct DataCompare {
+    std::size_t compared = 0, mismatched = 0;
+    std::size_t trueCompared = 0, trueMismatched = 0;
+    std::string sample;
+    void Add(bool same, bool dataTrue, const std::string& what)
+    {
+        ++compared;
+        trueCompared += dataTrue ? 1 : 0;
+        if (!same) {
+            ++mismatched;
+            trueMismatched += dataTrue ? 1 : 0;
+            if (sample.empty()) {
+                sample = what;
+            }
+        }
+    }
+    bool Pass(bool needTrue) const
+    {
+        return compared >= (needTrue ? 1 : 100) && mismatched * 50 <= compared && (!needTrue || (trueCompared > 0 && trueMismatched == 0));
+    }
+    std::string Text() const
+    {
+        return "比较 " + std::to_string(compared) + " 项、不符 " + std::to_string(mismatched) + " 项" +
+            (trueCompared ? "（数据为 true 的 " + std::to_string(trueCompared) + " 项里不符 " + std::to_string(trueMismatched) + " 项）" : "") +
+            (sample.empty() ? "" : "，例：" + sample);
+    }
+};
+
+void CompareBuffData(const std::unordered_map<std::uint32_t, std::uintptr_t>& library)
+{
+    const std::string root = g_dd.game()->game_root();
+    std::unordered_map<std::uint32_t, JValue> byKey;
+    std::set<std::uint32_t> twice;
+    std::size_t files = 0;
+    for (const char* name : { "base.buffs.json", "non_exported.buffs.json" }) {
+        std::vector<JValue> buffs;
+        if (!LoadBuffFile(Widen(root) + L"\\shared\\buffs\\" + Widen(name), &buffs)) {
+            continue;
+        }
+        ++files;
+        for (auto& buff : buffs) {
+            const JValue* id = buff.Get("id");
+            if (buff.kind != JValue::Obj || !id || id->kind != JValue::Str || id->s.empty()) {
+                continue;
+            }
+            const std::uint32_t key = GameHash(id->s);
+            if (!byKey.emplace(key, std::move(buff)).second) {
+                twice.insert(key);
+            }
+        }
+    }
+    if (files == 0) {
+        g_dd.log().warn("读不了 shared/buffs 下的数据文件，不和数据对照");
+        return;
+    }
+    DataCompare amount, inactive, battle, sub;
+    std::size_t missing = 0;
+    for (const auto& [key, buff] : byKey) {
+        if (twice.count(key)) {
+            continue;
+        }
+        const auto it = library.find(key);
+        if (it == library.end()) {
+            ++missing;
+            continue;
+        }
+        const std::uintptr_t inst = it->second;
+        const std::string id = buff.Get("id")->s;
+        if (const JValue* v = buff.Get("amount"); v && v->kind == JValue::Num) {
+            const float want = static_cast<float>(v->n);
+            const float got = RdOr<float>(inst + kInstAmount, NAN);
+            const bool same = got == want || (std::isfinite(got) && std::fabs(got - want) <= 1e-6f * (std::max)(1.0f, std::fabs(want)));
+            char text[160];
+            std::snprintf(text, sizeof(text), "%s 的 amount 数据 %g、内存 %g", id.c_str(), static_cast<double>(want), static_cast<double>(got));
+            amount.Add(same, false, text);
+        }
+        const auto flag = [&](DataCompare& c, const char* jsonKey, std::size_t offset) {
+            const JValue* v = buff.Get(jsonKey);
+            if (!v || v->kind != JValue::Bool) {
+                return;
+            }
+            const std::uint8_t got = RdOr<std::uint8_t>(inst + offset, 9);
+            c.Add(got == (v->b ? 1 : 0), v->b, id + " 的 " + jsonKey + " 数据 " + (v->b ? "true" : "false") + "、内存 " + std::to_string(got));
+        };
+        flag(inactive, "remove_if_not_active", kInstRemoveInactive);
+        flag(battle, "remove_on_battle_complete", kInstRemoveBattle);
+        if (const JValue* v = buff.Get("stat_sub_type"); v && v->kind == JValue::Str && v->s.size() < kGameTextCap) {
+            std::string got;
+            const bool read = FixedString(inst + kInstSubType, kGameTextCap, &got, true);
+            sub.Add(read && got == v->s, false, id + " 的 stat_sub_type 数据 '" + v->s + "'、内存 '" + got + "'");
+        }
+    }
+    const std::string head = "shared/buffs 的数据 " + std::to_string(byKey.size()) + " 个 id（两份文件都有的 " + std::to_string(twice.size()) +
+        " 个不比，Buff 库里没有的 " + std::to_string(missing) + " 个）；";
+    if (amount.compared) {
+        Rec("InstAmount", "buff_library_matches_data", head + "amount（+" + Hex(kInstAmount) + "）" + amount.Text(), amount.Pass(false));
+    }
+    if (inactive.trueCompared) {
+        Rec("InstRemoveInactive", "buff_library_matches_data", head + "remove_if_not_active（+" + Hex(kInstRemoveInactive) + "）" + inactive.Text(),
+            inactive.Pass(true));
+    }
+    if (battle.trueCompared) {
+        Rec("InstRemoveBattle", "buff_library_matches_data", head + "remove_on_battle_complete（+" + Hex(kInstRemoveBattle) + "）" + battle.Text(),
+            battle.Pass(true));
+    }
+    if (sub.compared) {
+        Rec("InstSubType", "buff_library_matches_data", head + "stat_sub_type（+" + Hex(kInstSubType) + "）" + sub.Text(), sub.Pass(false));
+    }
+}
+
 bool InTable(const char* const* names, std::size_t count, const std::string& text)
 {
     for (std::size_t i = 0; i < count; ++i) {
@@ -426,6 +747,10 @@ void CheckBuffLibrary()
         return;
     }
     std::size_t total = 0, hashOk = 0, statOk = 0, scalarOk = 0, flagOk = 0;
+    // U1 第四轮修复续 FI：位置型项（InstId、InstIdHash、InstSubType、InstSubHash、InstTarget）的区分检查，和数据对照用的 键 → Instance
+    std::size_t idHashFieldOk = 0, subRead = 0, subNonEmpty = 0, subHashOk = 0, targetOk = 0;
+    std::string idHashSample, subHashSample, targetSample;
+    std::unordered_map<std::uint32_t, std::uintptr_t> byKey;
     struct Sub {
         const char* item;
         std::size_t ok = 0, bad = 0;
@@ -435,8 +760,37 @@ void CheckBuffLibrary()
         { "SubStatHealSource" } };
     const bool walked = WalkMap(library, 20000, [&](std::uint32_t key, std::uintptr_t inst) {
         ++total;
+        byKey.emplace(key, inst);
         std::string id, sub;
         hashOk += FixedString(inst + kInstId, kGameTextCap, &id) && GameHash(id) == key ? 1 : 0;
+        // id 的哈希字段（InstIdHash）等于 map 的键：邻近的 target、标志、id 的末尾读到的不会恰好是键
+        const std::uint32_t idHash = RdOr<std::uint32_t>(inst + kInstIdHash, ~key);
+        idHashFieldOk += idHash == key ? 1 : 0;
+        if (idHash != key && idHashSample.empty()) {
+            char text[120];
+            std::snprintf(text, sizeof(text), "键 %08X 的 +%zX 是 %08X", key, kInstIdHash, idHash);
+            idHashSample = text;
+        }
+        // target（InstTarget）是 0 或 1（弱：邻近的 id 末尾也常是 0）
+        const std::uint32_t target = RdOr<std::uint32_t>(inst + kInstTarget, 9);
+        targetOk += target <= 1 ? 1 : 0;
+        if (target > 1 && targetSample.empty()) {
+            targetSample = id + " 的 target 是 " + std::to_string(target);
+        }
+        // sub_type 字符串的游戏哈希等于它的哈希字段（InstSubType、InstSubHash 一起）：两个偏移任何一个错了都对不上（空串的哈希是 0，
+        // 不能单独说明什么，至少要有非空的）
+        {
+            std::string text;
+            if (FixedString(inst + kInstSubType, kGameTextCap, &text, true)) {
+                ++subRead;
+                subNonEmpty += text.empty() ? 0 : 1;
+                const std::uint32_t subHash = RdOr<std::uint32_t>(inst + kInstSubHash, ~GameHash(text));
+                subHashOk += subHash == GameHash(text) ? 1 : 0;
+                if (subHash != GameHash(text) && subHashSample.empty()) {
+                    subHashSample = id + " 的 sub_type '" + text + "'";
+                }
+            }
+        }
         const std::int32_t st = RdOr<std::int32_t>(inst + kInstStat, -1);
         statOk += st >= 0 && st < static_cast<std::int32_t>(kEnumStat) ? 1 : 0;
         const float amount = RdOr<float>(inst + kInstAmount, NAN);
@@ -480,6 +834,19 @@ void CheckBuffLibrary()
     Rec("GameTextCap", "buff_library_keys", text + "，id 在 " + Hex(kGameTextCap) + " 字节里以 0 结尾且哈希对得上的 " + std::to_string(hashOk) + " 条",
         hashOk == total);
     Rec("InstStat", "buff_library_stat", text + "，stat_type 在枚举表范围里的 " + std::to_string(statOk) + " 条", statOk == total);
+    // U1 第四轮修复续 FI：位置型项的区分检查（records.py 的覆盖表）
+    Rec("InstId", "buff_library_id_hash", text + "，+" + Hex(kInstId) + " 的 id 在 " + Hex(kGameTextCap) + " 字节里以 0 结尾、游戏哈希等于键的 " +
+        std::to_string(hashOk) + " 条", hashOk == total);
+    Rec("InstIdHash", "buff_library_id_hash_field", text + "，+" + Hex(kInstIdHash) + " 的 uint32 等于键的 " + std::to_string(idHashFieldOk) + " 条" +
+        (idHashSample.empty() ? "" : "（例：" + idHashSample + "）"), idHashFieldOk == total);
+    const std::string subText = text + "，+" + Hex(kInstSubType) + " 的 sub_type 读得出 " + std::to_string(subRead) + " 条（非空 " +
+        std::to_string(subNonEmpty) + "），游戏哈希等于 +" + Hex(kInstSubHash) + " 的 " + std::to_string(subHashOk) + " 条" +
+        (subHashSample.empty() ? "" : "（例：" + subHashSample + " 对不上）");
+    Rec("InstSubType", "buff_library_sub_hash", subText, subRead == total && subNonEmpty > 0 && subHashOk == total);
+    Rec("InstSubHash", "buff_library_sub_hash", subText, subRead == total && subNonEmpty > 0 && subHashOk == total);
+    Rec("InstTarget", "buff_library_target_range", text + "，+" + Hex(kInstTarget) + " 的 target 是 0 或 1 的 " + std::to_string(targetOk) + " 条（弱）" +
+        (targetSample.empty() ? "" : "（例：" + targetSample + "）"), targetOk == total);
+    CompareBuffData(byKey);
     Rec("InstScalarSize", "buff_library_scalars", text + "，amount 有限、duration 合理的 " + std::to_string(scalarOk) + " 条", scalarOk == total);
     Rec("InstFlagSize", "buff_library_flags", text + "，三个 bool 字段都是 0/1 的 " + std::to_string(flagOk) + " 条", flagOk == total);
     for (const auto& s : subs) {
@@ -502,7 +869,7 @@ void CheckEffectMap()
     if (!map) {
         return;
     }
-    std::size_t total = 0, nameOk = 0, targetOk = 0, flagOk = 0, scalarOk = 0, idsOk = 0, readable = 0;
+    std::size_t total = 0, nameOk = 0, targetOk = 0, flagOk = 0, scalarOk = 0, readable = 0;
     const bool walked = WalkMap(map, 50000, [&](std::uint32_t key, std::uintptr_t valueAt) {
         ++total;
         const std::uintptr_t effect = RdOr<std::uintptr_t>(valueAt);
@@ -516,9 +883,6 @@ void CheckEffectMap()
         flagOk += flags ? 1 : 0;
         const float chance = RdOr<float>(effect + kEffectChance, NAN);
         scalarOk += std::isfinite(chance) && chance >= -10.0f && chance <= 10.0f ? 1 : 0;
-        std::uintptr_t first = 0;
-        std::size_t n = 0;
-        idsOk += Vector(effect + kEffectBuffIds, 4, kEffectListBuffIds, &first, &n) ? 1 : 0;
         std::uint8_t probe[8];
         readable += ReadBytes(effect + kEffectReadSize - sizeof(probe), probe, sizeof(probe)) ? 1 : 0;
     });
@@ -535,8 +899,6 @@ void CheckEffectMap()
         targetOk == total);
     Rec("EffectFlagSize", "effect_flags", text + "，5 个 bool 字段都是 0/1 的 " + std::to_string(flagOk) + " 条", flagOk == total);
     Rec("EffectScalarSize", "effect_scalars", text + "，.chance 是 -10..10 的有限值的 " + std::to_string(scalarOk) + " 条", scalarOk == total);
-    Rec("EffectListBuffIds", "effect_buff_ids_count", text + "，.buff_ids 不超过 " + std::to_string(kEffectListBuffIds) + " 个的 " +
-        std::to_string(idsOk) + " 条", idsOk == total);
     Rec("EffectReadSize", "effect_prefix_readable", text + "，前 " + Hex(kEffectReadSize) + " 字节可读的 " + std::to_string(readable) + " 条（弱：只看可读）",
         readable == total);
 }
@@ -706,7 +1068,11 @@ DD_EXPORT bool DD_CALL DDPlugin_Load(const DDApi* api)
     }
     std::string why;
     if (!g_records.Init(g_dd, "probe_layout", &why)) {
-        g_dd.log().info("不写候选版本的核对记录：{}", why);
+        if (g_records.ManifestMismatch()) {
+            g_dd.log().error("不写候选版本的核对记录：{}", why);
+        } else {
+            g_dd.log().info("不写候选版本的核对记录：{}", why);
+        }
         return true;
     }
     if (!ResolveAddresses()) {

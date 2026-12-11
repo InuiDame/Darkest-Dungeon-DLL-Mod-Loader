@@ -216,7 +216,8 @@ const std::vector<QueryDef>& QueryDefs()
                 { { "arg", Raw::I32, kQyLootDarknessBuff_arg }, false } } },
         { "ProvisionIsItemTooltipsEnabledQuery", { { { "enabled", Raw::B8, kQyProvisionIsItemTooltipsEnabled_enabled }, true } } },
         { "ProvisionSupplyBuffQuery", { { { "items_first", Raw::Ptr, kQyProvisionSupplyBuff_items_first }, false } } },
-        { "TownGoldInterestBuffQuery", { { { "interest", Raw::I32, kQyTownGoldInterestBuff_interest }, true } } },
+        // U1 第四轮修复续 FI：游戏没有这个 Query 的派发点，可写字段确认不了（没有 game_listener_writes 的记录），interest 改成只读
+        { "TownGoldInterestBuffQuery", { { { "interest", Raw::I32, kQyTownGoldInterestBuff_interest }, false } } },
         { "TownVisitIdleStressBuffQuery", { { { "stress_relief", Raw::F32, kQyTownVisitIdleStressBuff_stress_relief }, true }, { { "flag", Raw::B8, kQyTownVisitIdleStressBuff_flag }, true } } },
     };
     return kDefs;
@@ -279,6 +280,9 @@ struct FakeImpl {
     TypeState* type;
 };
 
+// 候选模式下 Query 负载比较的范围（U1 第四轮修复 FG）：负载的字段都在这之内（QueryDefs 的最远字段 +0x20）
+constexpr std::size_t kQueryProbeBytes = 0x40;
+
 struct TypeState {
     ListKind kind = ListKind::Event;
     int id = -1;
@@ -299,6 +303,21 @@ struct TypeState {
     std::vector<QueryField> queryFields;
     std::vector<std::uint32_t> querySlotIndices;
     bool firstLogged = false;
+    // 候选模式下 Query 的前置探测 listener（U1 第四轮修复 FG，审核 D 的 D1-S5、D2-B2；只在有可写字段的 Query 上注册）：排序键
+    // INT_MIN，排在游戏自己的回调之前，记下负载的原始字节；排在最后的通用 listener 再比一次，游戏回调写过的字节要正好落在
+    // 清单登记的可写字段上（CandQueryWrites）。不改负载、不中止派发
+    FakeListener probeListener{};
+    FakeImpl probeImpl{};
+    bool probeRegistered = false;
+    const std::uint8_t* probeObject = nullptr;
+    DWORD probeThread = 0;
+    std::uint32_t probeEnd = 0;
+    std::uint8_t probeBytes[kQueryProbeBytes]{};
+    std::uint32_t probeUnchanged = 0;  // 游戏回调没有写负载的派发次数（看不出可写字段的位置）
+    // _Do_call 的护栏（U1 第四轮修复续 FI，ImplDoCallSeh）：核对过 RTTI 类型的负载虚表（同一个虚表不再走 RTTI），护栏触发后这个类型停用
+    const void* payloadVtables[4]{};
+    std::atomic<bool> guardTripped{ false };
+    bool payloadClassRecorded = false;
 };
 
 // ---- 语义主题字段表 ----
@@ -667,9 +686,35 @@ void CandActorArg(const char* item, const void* actor, float value, const char* 
 
 // ---- 语义 hook 的 detour ----
 
+// 候选版本的区分检查（U1 第四轮修复续 FI，HitDataScalarSize）：ApplyHit（5BA5F5）把目标数据 +8 原样 movss 进 xmm2，调用目标的槽位 50。
+// DispatchHit 调用原 ApplyHit 前记下按 float 读到的 +TargetDamage 的位模式，同一次调用里目标第一次进槽位 50 时比较伤害参数。字段换成
+// double、int 或者偏移不对时，游戏换算出的参数和我们按 float 读的位模式不同（伤害是 0 时 double、int 的低 4 字节也是 0，看不出，不记）
+struct PendingHitDamage {
+    const void* target = nullptr;
+    std::uint32_t bits = 0;
+};
+thread_local PendingHitDamage t_pendingHitDamage;
+
+void CandHitDamageArg(const void* self, float damage)
+{
+    if (!t_pendingHitDamage.target || t_pendingHitDamage.target != self) {
+        return;
+    }
+    const std::uint32_t expected = t_pendingHitDamage.bits;
+    t_pendingHitDamage = {};
+    const std::uint32_t got = std::bit_cast<std::uint32_t>(damage);
+    char text[200];
+    std::snprintf(text, sizeof(text), "ApplyHit 前按 float 读目标数据 +0x%zX 是 %g（位模式 %08X），槽位 50 收到的伤害参数是 %g（%08X）", kTargetDamage,
+        static_cast<double>(std::bit_cast<float>(expected)), expected, static_cast<double>(damage), got);
+    cand::Record("HitDataScalarSize", "apply_hit_damage_arg", text, got == expected);
+}
+
 void* DamageImpl(DamageFn orig, bool isHero, void* self, void* prng, float damage, const int* type, unsigned src,
     const int* st, bool crit, void* attacker)
 {
+    if (cand::Active()) {
+        CandHitDamageArg(self, damage);
+    }
     if (!IsMain() || !orig) {
         if (!IsMain()) {
             LogNonMainOnce("damage");
@@ -1181,7 +1226,16 @@ void DispatchHit(void* battle, void* attack, void* tgt, bool originalHit)
         *reinterpret_cast<float*>(td + kTargetDamage) = damage;
         td[kTargetHit] = hit ? 1 : 0;
     }
+    // HitDataScalarSize 的区分检查（候选模式）：记下这次 ApplyHit 会传给目标槽位 50 的伤害（CandHitDamageArg）
+    const bool pendingDamage = cand::Active() && hit && target;
+    if (pendingDamage) {
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(ReadFloat(tgt, kTargetDamage));
+        t_pendingHitDamage = bits != 0 && std::isfinite(std::bit_cast<float>(bits)) ? PendingHitDamage{ target, bits } : PendingHitDamage{};
+    }
     (hit ? hitOrig : missOrig)(battle, attack, tgt);
+    if (pendingDamage) {
+        t_pendingHitDamage = {};  // 这次没进槽位 50（技能不造成伤害）：不记
+    }
     if (Dispatchable(c.hitPost)) {
         Slot post[kMaxFields]{};
         post[HF_attacker].v.p = attacker;
@@ -2006,6 +2060,10 @@ struct System::Impl {
             // Query 让回调看到游戏累加之后的结果，排在最后
             type->listener.priority = INT_MAX;
             type->listener.funcImpl = &type->impl;
+            type->probeImpl.vtable = type->impl.vtable;
+            type->probeImpl.type = type.get();
+            type->probeListener.priority = INT_MIN;
+            type->probeListener.funcImpl = &type->probeImpl;
             auto it = queryVtables.find(type->name);
             if (it != queryVtables.end()) {
                 type->listenerVtable = it->second;
@@ -2051,21 +2109,26 @@ struct System::Impl {
                                        : EntryLayout{ kQueryListenerEntrySize, kQueryListenerEntryListener, kQueryListenerEntryActive };
     }
 
-    void AddListener(TypeState& type)
+    // listener 为空时是通用 listener；候选模式下 Query 的前置探测 listener 也经这里注册（记录只对通用 listener 写）
+    void AddListener(TypeState& type, FakeListener* listener = nullptr)
     {
         auto* list = ListOf(type);
         if (!list) {
             return;
         }
+        const bool probe = listener != nullptr && listener != &type.listener;
+        if (!listener) {
+            listener = &type.listener;
+        }
         const EntryLayout layout = EntryOf(type.kind);
         std::size_t before = 0;
         const bool beforeOk = EntryCount(list->first, list->last, layout.stride, &before);
         if (type.kind == ListKind::Event) {
-            reinterpret_cast<ListenerAddFn>(deps.addr->listenerAdd)(list, &type.listener);
+            reinterpret_cast<ListenerAddFn>(deps.addr->listenerAdd)(list, listener);
         } else {
-            reinterpret_cast<ListenerAddFn>(deps.addr->queryListenerAdd)(list, &type.listener);
+            reinterpret_cast<ListenerAddFn>(deps.addr->queryListenerAdd)(list, listener);
         }
-        if (cand::Active()) {
+        if (cand::Active() && !probe) {
             // 候选版本的核对记录（U1 修复 FE）：按 2 个参数调用 Add 之后，列表多了一个表项，它指向我们的 listener、active 为 1
             std::size_t after = 0;
             int ours = 0;
@@ -2083,12 +2146,15 @@ struct System::Impl {
         }
     }
 
-    // 注销：active 清零并置 dirty（游戏析构的做法）
-    void DeactivateListener(TypeState& type)
+    // 注销：active 清零并置 dirty（游戏析构的做法）。listener 为空时是通用 listener
+    void DeactivateListener(TypeState& type, FakeListener* listener = nullptr)
     {
         auto* list = ListOf(type);
         if (!list) {
             return;
+        }
+        if (!listener) {
+            listener = &type.listener;
         }
         const EntryLayout layout = EntryOf(type.kind);
         std::size_t count = 0;
@@ -2098,7 +2164,7 @@ struct System::Impl {
         }
         for (std::size_t i = 0; i < count; ++i) {
             auto* e = list->first + i * layout.stride;
-            if (*reinterpret_cast<void**>(e + layout.listener) == &type.listener) {
+            if (*reinterpret_cast<void**>(e + layout.listener) == listener) {
                 e[layout.active] = 0;
                 list->dirty = 1;
             }
@@ -2134,6 +2200,12 @@ struct System::Impl {
                     type.listener.vtable = type.listenerVtable;
                     AddListener(type);
                     type.registered = true;
+                    if (type.kind == ListKind::Query && cand::Active() && !type.probeRegistered && HasWritableField(type)) {
+                        type.probeListener.vtable = type.listenerVtable;
+                        AddListener(type, &type.probeListener);
+                        type.probeRegistered = true;
+                        Log(DD_LOG_INFO, "候选版本：" + type.topic->name + " 加了前置探测 listener（排在游戏回调之前，核对游戏回调写的字节落在可写字段上）");
+                    }
                     if (!type.orderLogged && !type.forgedVtable) {
                         LogListOrder(type, "注册后");
                     }
@@ -2146,6 +2218,10 @@ struct System::Impl {
                     }
                     DeactivateListener(type);
                     type.registered = false;
+                    if (type.probeRegistered) {
+                        DeactivateListener(type, &type.probeListener);
+                        type.probeRegistered = false;
+                    }
                     LogChurn("listener " + type.topic->name, false, "listener 已注销：" + type.topic->name);
                 }
             }
@@ -2289,6 +2365,11 @@ struct System::Impl {
 
     void HandleEventCallback(TypeState& type, const std::uint8_t* event);
     void HandleQueryCallback(TypeState& type, std::uint8_t* query);
+
+    static bool HasWritableField(const TypeState& type)
+    {
+        return std::any_of(type.queryFields.begin(), type.queryFields.end(), [](const QueryField& f) { return f.writable; });
+    }
 
     // ---- 语义 hook ----
     void BuildHookDefs()
@@ -2508,6 +2589,97 @@ static_assert(kArgs<decltype(&ImplDoCall)> == kProtoStdFuncDoCall, "_Do_call 的
 // 回调入口用的全局实例（同时只有一个 System）
 System::Impl* g_impl = nullptr;
 
+// ---- 候选模式下 Query 可写字段的核对（U1 第四轮修复 FG，审核 D 的 D1-S5、D2-B2）----
+// 可写字段（QueryDefs 里 writable，DDCore 按这个偏移写回）只靠「值在合理范围里」分不出邻居字段。这里看游戏自己的回调：前置探测
+// listener（排序键 INT_MIN）记下负载的原始字节，通用 listener（INT_MAX）派发前再比一次。游戏回调改过的字节都落在登记的可写字段
+// [偏移, 偏移+宽度) 里、这个字段自己的字节变了，这个字段记 pass（check=game_listener_writes）；有改过的字节不在任何可写字段里
+// （负载插了字段、清单还是旧偏移时，游戏写的是新位置），这个 Query 的每个可写字段记 fail。游戏回调这次没写负载时看不出，不记。
+// 分不出的情形：同一个负载里两个同宽度的可写字段互换（两个都被写时）
+std::uint32_t RawWidth(const FieldMap& map)
+{
+    switch (map.raw) {
+    case Raw::I32:
+    case Raw::U32:
+    case Raw::F32: return 4;
+    case Raw::B8: return 1;
+    case Raw::Ptr: return 8;
+    case Raw::Str: return map.cap;
+    default: return 0;
+    }
+}
+
+void CandQueryProbe(TypeState& type, const std::uint8_t* query)
+{
+    std::uint32_t end = 8;
+    for (const auto& field : type.queryFields) {
+        end = (std::max)(end, field.map.offset + RawWidth(field.map));
+    }
+    type.probeObject = nullptr;
+    if (end > kQueryProbeBytes || !CandReadable(query, end)) {
+        return;
+    }
+    std::memcpy(type.probeBytes, query, end);
+    type.probeEnd = end;
+    type.probeThread = GetCurrentThreadId();
+    type.probeObject = query;
+}
+
+void CandQueryWrites(TypeState& type, const std::uint8_t* query)
+{
+    if (!type.probeRegistered || type.probeObject != query || type.probeThread != GetCurrentThreadId()) {
+        return;  // 这次派发前置探测没有跑（刚注册、负载读不了）
+    }
+    type.probeObject = nullptr;
+    const std::uint32_t end = type.probeEnd;
+    std::string changed;
+    std::string outside;
+    bool any = false;
+    for (std::uint32_t i = 8; i < end; ++i) {  // +0 是虚表
+        if (query[i] == type.probeBytes[i]) {
+            continue;
+        }
+        any = true;
+        char at[16];
+        std::snprintf(at, sizeof(at), "%s+0x%X", changed.empty() ? "" : " ", i);
+        changed += at;
+        bool covered = false;
+        for (const auto& field : type.queryFields) {
+            covered = covered || (field.writable && i >= field.map.offset && i < field.map.offset + RawWidth(field.map));
+        }
+        if (!covered) {
+            outside += at;
+        }
+    }
+    if (!any) {
+        ++type.probeUnchanged;
+        return;
+    }
+    std::string base = type.name;
+    const std::string suffix = "Query";
+    if (base.size() > suffix.size() && base.compare(base.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        base.resize(base.size() - suffix.size());
+    }
+    for (const auto& field : type.queryFields) {
+        if (!field.writable) {
+            continue;
+        }
+        const std::uint32_t off = field.map.offset;
+        const std::uint32_t width = RawWidth(field.map);
+        bool mine = false;
+        for (std::uint32_t i = off; i < off + width && i < end; ++i) {
+            mine = mine || query[i] != type.probeBytes[i];
+        }
+        if (!mine && outside.empty()) {
+            continue;  // 这个字段这次没被游戏写，看不出
+        }
+        char text[320];
+        std::snprintf(text, sizeof(text), "%s：游戏回调改了负载的字节%s；%s +0x%X（%u 字节）%s%s", type.name.c_str(), changed.c_str(),
+            field.map.field, off, width, mine ? "被改了" : "没被改",
+            outside.empty() ? "，改动的字节都在可写字段里" : ("，不在任何可写字段里的有" + outside).c_str());
+        cand::Record((std::string("Qy") + base + "_" + field.map.field).c_str(), "game_listener_writes", text, mine && outside.empty());
+    }
+}
+
 // SEH 外壳：_Do_call 不能抛异常穿越游戏栈帧
 // 候选版本的核对记录（U1 修复 FE）：游戏第一次经我们的实现调用 _Do_call 时看参数（ProtoStdFuncDoCall）；伪造虚表的 listener
 // 收到调用说明 __RTDynamicCast 认了我们按 Rtti*Size 写的 COL、CHD、BCD，而且只用了虚表 -1 处的 COL（ForgedListenerVtableSlots）
@@ -2534,9 +2706,131 @@ void CandDoCall(FakeImpl* self, const void* const* ppEvent)
     }
 }
 
+// ---- _Do_call 的护栏（U1 第四轮修复续 FI，fh-report 第 3.4 节）----
+// ProtoStdFuncDoCall 是游戏经实现的虚表调用我们，原型检查用不上。原型变了（少传、多传、按值返回的大对象用隐藏指针挤占 rcx/rdx）时我们拿到
+// 的是错的 this 或参数，Query 的回调会把可写字段写回到错的地方。所以每次先核对再用，不成立时这次不读、不写（返回 0，游戏照常派发给
+// 后面的 listener），这个类型停用：
+//   1. this 是我们自己的实现对象：虚表是 kImplVtableStorage，它的 type 指回来的 impl / probeImpl 就是它；
+//   2. 参数（T const*&&）指向一个对象，对象虚表 -1 的 COL 所指的类型、或者 CHD 里它的某个基类的修饰名以 .?AV<T>@ 开头（listener 的 T；
+//      类名表是不带命名空间的短名，RTTI 里带命名空间的类是 .?AV<T>@<命名空间>@@，knowledge/dd1/events.md）。
+// COL、CHD、BCD 按 MSVC x64 的 RTTI 布局读（同 FindListenerVtables；COL 的大小是 RttiObjectLocatorSize，名字在 TypeDescriptor
+// +RttiTypeDescriptorName），只读映像里的内存。decorated 是要比较的前缀
+bool RttiIsA(const std::uint8_t* image, std::size_t imageSize, const void* vtable, const std::string& decorated)
+{
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto vt = reinterpret_cast<std::uintptr_t>(vtable);
+    if (!image || vt < base + 8 || vt >= base + imageSize) {
+        return false;
+    }
+    const std::uintptr_t colAt = *reinterpret_cast<const std::uintptr_t*>(vt - 8);
+    if (colAt < base || colAt >= base + imageSize || base + imageSize - colAt < kRttiObjectLocatorSize) {
+        return false;
+    }
+    const auto* col = reinterpret_cast<const std::uint32_t*>(colAt);
+    if (col[0] != 1 || col[5] != colAt - base) {
+        return false;
+    }
+    const auto named = [&](std::uint32_t tdRva) {
+        if (tdRva < 0x1000 || static_cast<std::size_t>(tdRva) + kRttiTypeDescriptorName + decorated.size() > imageSize) {
+            return false;
+        }
+        return std::memcmp(image + tdRva + kRttiTypeDescriptorName, decorated.data(), decorated.size()) == 0;
+    };
+    if (named(col[3])) {
+        return true;
+    }
+    // ClassHierarchyDescriptor：+8 基类个数，+0xC 基类数组的 RVA；数组里每一项是 BaseClassDescriptor 的 RVA，BCD 的 +0 是 TypeDescriptor 的 RVA
+    const std::uint32_t chdRva = col[4];
+    if (chdRva < 0x1000 || static_cast<std::size_t>(chdRva) + 16 > imageSize) {
+        return false;
+    }
+    const auto* chd = reinterpret_cast<const std::uint32_t*>(image + chdRva);
+    const std::uint32_t count = chd[2];
+    const std::uint32_t arrayRva = chd[3];
+    if (count > 64 || arrayRva < 0x1000 || static_cast<std::size_t>(arrayRva) + 4ull * count > imageSize) {
+        return false;
+    }
+    const auto* bases = reinterpret_cast<const std::uint32_t*>(image + arrayRva);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (bases[i] >= 0x1000 && static_cast<std::size_t>(bases[i]) + 4 <= imageSize &&
+            named(*reinterpret_cast<const std::uint32_t*>(image + bases[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PayloadClassOk(TypeState& type, const void* object)
+{
+    if (!object) {
+        return false;
+    }
+    const void* vtable = *static_cast<void* const*>(object);
+    for (const void* known : type.payloadVtables) {
+        if (known && known == vtable) {
+            return true;
+        }
+    }
+    if (!RttiIsA(g_impl->image, g_impl->imageSize, vtable, ".?AV" + type.name + "@")) {
+        return false;
+    }
+    for (const void*& slot : type.payloadVtables) {
+        if (!slot) {
+            slot = vtable;
+            break;
+        }
+    }
+    return true;
+}
+
+void TripDoCallGuard(TypeState* type, const char* why)
+{
+    static std::atomic<bool> anyLogged{ false };
+    const bool first = type ? !type->guardTripped.exchange(true) : !anyLogged.exchange(true);
+    if (!first) {
+        return;
+    }
+    const std::string name = type ? type->name : std::string("?");
+    const std::string text = "游戏调用 std::function 实现的 _Do_call 时参数对不上（" + std::string(why) + "，" + name +
+        "；ProtoStdFuncDoCall 可能变了），这次不读不写，" + (type ? "这个类型的事件桥停用" : "忽略这次调用");
+    g_impl->Log(DD_LOG_ERROR, text);
+    cand::Record("ProtoStdFuncDoCall", "do_call_payload_class", text, false);
+}
+
+// 候选版本的核对记录：每个类型第一次通过护栏时记一条（ProtoStdFuncDoCall 的区分检查：原型变了时参数不会恰好指向 T 的对象）
+void RecordPayloadClass(TypeState& type)
+{
+    type.payloadClassRecorded = true;
+    cand::Record("ProtoStdFuncDoCall", "do_call_payload_class",
+        std::string(type.kind == ListKind::Event ? "Event " : "Query ") + type.name + "：this 是我们的实现，参数指向的对象的 RTTI 类型（或基类）是 .?AV" +
+            type.name + "@…", true);
+}
+
 int ImplDoCallSeh(FakeImpl* self, const void* const* ppEvent)
 {
     __try {
+        // 护栏 1：this 是我们的实现对象（U1 第四轮修复续 FI）
+        if (!self || self->vtable != kImplVtableStorage || !self->type || (&self->type->impl != self && &self->type->probeImpl != self)) {
+            TripDoCallGuard(nullptr, "this 不是 DDCore 的实现对象");
+            return 0;
+        }
+        if (self->type->guardTripped) {
+            return 0;
+        }
+        // 护栏 2：参数指向这个 listener 的 T 的对象
+        const void* const object = ppEvent ? *ppEvent : nullptr;
+        if (!PayloadClassOk(*self->type, object)) {
+            TripDoCallGuard(self->type, "参数不是指向这个类型的对象");
+            return 0;
+        }
+        if (cand::Active() && !self->type->payloadClassRecorded && self == &self->type->impl) {
+            RecordPayloadClass(*self->type);
+        }
+        // 候选模式下 Query 的前置探测 listener：只记负载的原始字节（CandQueryProbe），不派发
+        if (self == &self->type->probeImpl) {
+            CandQueryProbe(*self->type, static_cast<const std::uint8_t*>(*ppEvent));
+            return 0;
+        }
         if (cand::Active()) {
             CandDoCall(self, ppEvent);
         }
@@ -2660,6 +2954,7 @@ void System::Impl::HandleQueryCallback(TypeState& type, std::uint8_t* query)
 {
     if (cand::Active()) {
         CandRawChecks(type, query);
+        CandQueryWrites(type, query);
     }
     const DWORD thread = GetCurrentThreadId();
     if (!type.firstLogged) {

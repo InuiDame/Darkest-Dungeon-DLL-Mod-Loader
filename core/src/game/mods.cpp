@@ -191,13 +191,23 @@ EnabledModsResult ReadEnabledMods(void* const* userServices, const void* applied
             result.error = "启用列表第 " + std::to_string(i) + " 项读取失败";
             return result;
         }
-        // 和游戏自己的查找（38F0B0）相同：name 和 source 都相等，取第一个
+        // 和游戏自己的查找（38F0B0）相同：name 和 source 都相等。U1 第四轮修复续 FI 的护栏：对上的已安装 Mod 不止一个时不取第一个，
+        // 按没找到处理（不加载它的 Lua 脚本）。UgcIdSource、UgcIdSourceCap 等读错时两边读的是同样的错字节，同名的两个 Mod（本地一份、
+        // 创意工坊一份）可能都对得上，取第一个会加载错的那一份；按没找到处理只会少加载。游戏数据里 name、source 相同的已安装 Mod 本来
+        // 就不该有两个
+        const Installed* match = nullptr;
+        std::size_t matches = 0;
         for (const auto& item : installed) {
             if (item.name == mod.name && item.source == mod.source) {
-                mod.rawPath = item.path;
-                mod.found = ResolveDirectory(item.path, gameRoot, mod.dir);
-                break;
+                match = match ? match : &item;
+                ++matches;
             }
+        }
+        if (matches == 1) {
+            mod.rawPath = match->path;
+            mod.found = ResolveDirectory(match->path, gameRoot, mod.dir);
+        } else if (matches > 1) {
+            mod.rawPath = "（name、source 对上了 " + std::to_string(matches) + " 个已安装的 Mod，不唯一，不加载）";
         }
         result.mods.push_back(std::move(mod));
     }

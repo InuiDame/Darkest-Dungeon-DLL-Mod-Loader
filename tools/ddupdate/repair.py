@@ -43,6 +43,9 @@ accept（U1 修复 FB 重写，审核 A 的 B2、S4、B1）：把 exe 的 SHA1 �
   U1 修复 FF（审核 C 的阻断 1）：确认机制重写（confirm.py：候选运行的结构化记录、关联函数里的反汇编复核、DD_ATTEST 允许的人工声明）；
   accept 是用户的步骤，写之前在终端里问一次（答 yes），--yes 只给 --tree 的副本和插件的 --sigs；候选记录原地换成 DD_KNOWN_BUILD，
   清单哈希随之变，确认记录存确认时和接受后的哈希、signatures.inc 的逐行改动，audit 命令事后复查（confirm.audit）。
+  U1 第四轮修复 FH（审核 D）：确认机制按「能不能区分错值」收紧（confirm.py 开头）；多了原型检查 proto；确认清单用到的候选运行
+  目录里有不通过的记录时，那一项用什么方式都不能确认（D1-B1）。主清单不能 --yes 按解析后的绝对路径判断（特征码、布局文件、
+  基线目录是仓库的都算，D1-S6）；插件的 accept（--sigs）要 --out（D1-S7）。
 
 blind：盲定位自测。以一个版本的基线为准、不用现有特征码扫描（放宽特征码这一手段也关掉，模式只用来在基线的
 旧函数里认出锚点指令——format 2 的基线直接存了下标，用不到模式），只靠调用图、锚点、指纹搜索在另一个 exe 里找
@@ -94,7 +97,8 @@ class Paths:
         if getattr(args, "sigs", None):
             self.sigs = Path(args.sigs)
             self.layout = Path(args.layout) if getattr(args, "layout", None) else None
-            self.plugin = True
+            # U1 第四轮修复 FH（审核 D 的 D1-S6）：--sigs 指向仓库的主清单时不是插件（原来照样算插件、少查依赖表）
+            self.plugin = not _same_file(self.sigs, manifest_mod.SIGS_FILE)
         else:
             self.sigs = game / "signatures.inc"
             self.layout = Path(args.layout) if getattr(args, "layout", None) else game / "layout.inc"
@@ -109,9 +113,30 @@ class Paths:
     def load(self):
         return manifest_mod.load(str(self.sigs), str(self.layout) if self.layout else None, use_layout=bool(self.layout))
 
+    def main_manifest(self, out_dir=None):
+        """写的是不是仓库里的主清单（U1 第四轮修复 FH，审核 D 的 D1-S6）：按解析后的绝对路径判断，特征码或布局文件就是仓库的
+        signatures.inc、layout.inc，或者基线写进仓库的 tools/baseline（out_dir 是 accept 实际写基线的目录），都算。原来只看命令
+        有没有带 --tree、--sigs，--tree DD.ModLoader、--sigs/--layout 指向主清单都放行了 --yes。"""
+        return (_same_file(self.sigs, manifest_mod.SIGS_FILE) or (self.layout is not None and _same_file(self.layout, manifest_mod.LAYOUT_FILE))
+                or _same_dir(out_dir or self.baseline_dir, baseline_mod.BASELINE_DIR))
+
     def baselines(self, explicit):
         files = explicit or ([] if self.plugin else sorted(self.baseline_dir.glob("*.json")))
         return [baseline_mod.load(p) for p in files]
+
+
+def _same_file(a, b):
+    try:
+        return Path(a).resolve() == Path(b).resolve() or (Path(a).exists() and Path(b).exists() and Path(a).samefile(b))
+    except OSError:
+        return False
+
+
+def _same_dir(a, b):
+    try:
+        return Path(a).resolve() == Path(b).resolve() or (Path(a).is_dir() and Path(b).is_dir() and Path(a).samefile(b))
+    except OSError:
+        return False
 
 
 def _rel(path, tree):
@@ -147,7 +172,10 @@ def make_hit_check(image, manifest, sig_results, sid, resolved):
 
 
 def need_class(sig):
-    return {"REQUIRED": "REQUIRED", "LOADER": "REQUIRED", "OPT": "OPT", "ANCHOR": "ANCHOR"}[sig.required]
+    # LOADER 按 Sig.need：早期 hook（依赖表有 loader）是必需项，主菜单版本号（只有 loader.version_ui）是可选项（U1 第四轮修复 FG）
+    if sig.required == "LOADER":
+        return sig.need
+    return {"REQUIRED": "REQUIRED", "OPT": "OPT", "ANCHOR": "ANCHOR"}[sig.required]
 
 
 # ---- 种子和放宽特征码 ----
@@ -928,9 +956,17 @@ def accept_gate(report, manifest):
 
 def cmd_accept(args, out):
     paths = Paths(args)
-    if getattr(args, "yes", False) and paths.tree is None and not paths.plugin:
-        # U1 修复 FF：accept 是用户的步骤。主清单不能跳过交互确认（代理和脚本只在 --tree 的副本里跑 accept）
-        out.write("不接受：仓库里的主清单不能用 --yes（accept 是用户的步骤，要在终端里交互确认；代理和脚本只在 --tree 的副本里跑）\n")
+    if paths.plugin and not args.out:
+        # U1 第四轮修复 FH（审核 D 的 D1-S7）：插件的 accept 和 baseline 一样要 --out。原来不带 --out 时插件的基线写进仓库的
+        # tools/baseline，版本名沿用主清单的，会把 steam.json 换成只有插件几条特征码的文件
+        out.write("不接受：插件的 accept（--sigs）要用 --out 指定基线和确认记录的目录（不能写进仓库的 tools/baseline，那里是主清单的基线）\n")
+        return EXIT_ERROR
+    out_dir = Path(args.out) if args.out else paths.baseline_dir
+    if getattr(args, "yes", False) and paths.main_manifest(out_dir):
+        # U1 修复 FF：accept 是用户的步骤。主清单不能跳过交互确认（代理和脚本只在 --tree 的副本里跑 accept）。U1 第四轮修复 FH：按解析后的
+        # 绝对路径判断（审核 D 的 D1-S6）
+        out.write("不接受：写的是仓库里的主清单（特征码、布局文件或基线目录就是仓库的），不能用 --yes（accept 是用户的步骤，要在终端里"
+                  "交互确认；代理和脚本只在 --tree 的副本里跑）\n")
         return EXIT_ERROR
     try:
         manifest = paths.load()
@@ -1026,13 +1062,14 @@ def cmd_accept(args, out):
     if who is None:
         out.write("不接受：取不到 guest 的 git 身份（git config user.name / user.email），确认人记不下来\n")
         return EXIT_ERROR
-    main_manifest = paths.tree is None and not paths.plugin
+    main_manifest = paths.main_manifest(out_dir)
     if getattr(args, "yes", False):
         answer, is_tty, interactive = "--yes", False, False
     else:
         attested = sorted((record or {}).get("attested", {}))
         question = (f"确认人 {who}：把 {image.sha1}（版本名 {label}）记为已知版本"
-                    + (f"，确认 {len(record['items'])} 项（人工声明 {len(attested)} 项" + (f"：{', '.join(attested)}" if attested else "") + "）"
+                    + (f"，确认 {len(record['items'])} 项（人工声明 {len(attested)} 项、{record.get('attest_declarations', len(attested))} 条声明"
+                       + (f"：{', '.join(attested)}" if attested else "") + "）"
                        if record else "")
                     + "。输入 yes 接受：")
         answer, is_tty = confirm_mod.ask(question, out)
@@ -1071,7 +1108,6 @@ def cmd_accept(args, out):
     label = manifest.known_builds.get(image.sha1)
     sig_results = sigs_mod.resolve_all(image, manifest, label, sigs_mod.foreign_patches())
     data = baseline_mod.generate(image, manifest, sig_results, label)
-    out_dir = Path(args.out) if args.out else paths.baseline_dir
     target = out_dir / f"{label}.json"
     baseline_mod.write(data, target)
     out.write(f"基线：{target}（{target.stat().st_size} 字节）\n")
@@ -1373,13 +1409,13 @@ def add_parsers(sub):
                    help="只放行运行时自己会发现并停用的失效（可选特征码失效、可选 RUNTIME 项的运行时依据不成立），别的失效照样拒绝")
     p.add_argument("--confirm", help="确认清单（JSON）：NONE 项、同组升级的项、依据位置无法确认的项逐项写核实方式和证据路径")
     p.add_argument("--confirm-template", help="生成要填的确认清单到这个文件，不接受")
-    p.add_argument("--yes", action="store_true", help="不在终端里问（只用于 --tree 的副本和插件的 --sigs；主清单的 accept 是用户的步骤，"
-                   "要交互确认）")
+    p.add_argument("--yes", action="store_true", help="不在终端里问（只用于 --tree 的副本和插件的 --sigs；写到仓库主清单的 accept 是用户的"
+                   "步骤，要交互确认，按解析后的路径判断）")
     p.add_argument("--baseline", action="append")
     p.add_argument("--sigs")
     p.add_argument("--layout")
     p.add_argument("--tree")
-    p.add_argument("--out", help="基线目录，默认 tools/baseline（--tree 时是 <tree>/tools/baseline）")
+    p.add_argument("--out", help="基线目录，默认 tools/baseline（--tree 时是 <tree>/tools/baseline）；插件的 --sigs 必须给")
 
     p = sub.add_parser("audit", help="事后复查 accept 写的确认记录（清单哈希、accept 的改动、证据文件、运行记录）")
     p.add_argument("record", help="确认记录：tools/baseline/confirm/<版本名>.json")

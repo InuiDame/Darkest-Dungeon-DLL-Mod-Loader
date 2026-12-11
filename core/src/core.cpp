@@ -2092,8 +2092,19 @@ bool ApplyLayoutCheck(const game::ResolveReport& report, bool knownBuild)
     c.addr.gate = check::BuildGate(report.check, report.sigs, knownBuild, &lines, c.candidate);
 
     const auto& evidence = check::Evidence();
-    std::size_t evOk = 0, evFail = 0, evBlocked = 0;
-    for (const auto& r : report.check.evidence) {
+    // 起点是 DDCore 不扫描的 LOADER 特征码的依据（主菜单版本号，加载器自己求值；U1 第四轮修复 FG）：没法求值是常态，不算、不记警告
+    const auto onLoaderSig = [&](std::size_t i) {
+        const int si = check::FindSig(evidence[i].sig);
+        return si >= 0 && static_cast<std::size_t>(si) < report.sigs.size() && !report.sigs[static_cast<std::size_t>(si)].scanned &&
+            report.check.evidence[i].status == check::EvStatus::Blocked;
+    };
+    std::size_t evOk = 0, evFail = 0, evBlocked = 0, evLoader = 0;
+    for (std::size_t i = 0; i < report.check.evidence.size() && i < evidence.size(); ++i) {
+        const auto& r = report.check.evidence[i];
+        if (onLoaderSig(i)) {
+            ++evLoader;
+            continue;
+        }
         (r.status == check::EvStatus::Ok ? evOk : (r.status == check::EvStatus::Fail ? evFail : evBlocked)) += 1;
     }
     std::size_t counts[5] = {};
@@ -2104,16 +2115,16 @@ bool ApplyLayoutCheck(const game::ResolveReport& report, bool knownBuild)
     const std::size_t groupsFailed = static_cast<std::size_t>(
         std::count_if(report.check.groups.begin(), report.check.groups.end(), [](const check::GroupResult& g) { return !g.ok; }));
     // 函数表在解析特征码之前建（HOOK 的入口检查要用），耗时算在扫描里
-    LogInfo("布局核对：特征码 %zu 条扫描 %.1f ms（含函数表 %.1f ms）；运行时依据 %zu 条（成立 %zu、不成立 %zu、没法求值 %zu），求值 %.1f ms；"
+    LogInfo("布局核对：特征码 %zu 条扫描 %.1f ms（含函数表 %.1f ms）；运行时依据 %zu 条（成立 %zu、不成立 %zu、没法求值 %zu、加载器自己求值 %zu），求值 %.1f ms；"
             "清单项 %zu 个（运行时核对通过 %zu、不成立 %zu、没法求值 %zu、只能离线核对 %zu、没有静态依据 %zu）；组 %zu 个（不成立 %zu），%s",
         report.sigs.size(), report.resolveMicros / 1000.0, report.check.tableMicros / 1000.0, evidence.size(), evOk, evFail, evBlocked,
-        report.check.micros / 1000.0, report.check.items.size(), counts[static_cast<std::size_t>(check::ItemState::Ok)],
+        evLoader, report.check.micros / 1000.0, report.check.items.size(), counts[static_cast<std::size_t>(check::ItemState::Ok)],
         counts[static_cast<std::size_t>(check::ItemState::Fail)], counts[static_cast<std::size_t>(check::ItemState::Blocked)],
         counts[static_cast<std::size_t>(check::ItemState::Offline)], counts[static_cast<std::size_t>(check::ItemState::Unverified)],
         report.check.groups.size(), groupsFailed, c.candidate ? "候选版本（按已知版本处理，仅限测试目录）" : (knownBuild ? "已知版本" : "未知版本"));
     for (std::size_t i = 0; i < evidence.size(); ++i) {
         const auto& r = report.check.evidence[i];
-        if (r.status == check::EvStatus::Ok) {
+        if (r.status == check::EvStatus::Ok || onLoaderSig(i)) {
             continue;
         }
         (r.status == check::EvStatus::Fail ? LogError : LogWarn)("布局核对：%s 的依据 %u（%s）%s：%s", evidence[i].item,

@@ -255,11 +255,6 @@ static_assert(kUgcPathCap == 0x200);  // game/mods.cpp 目录的 ReadFixedString
 static_assert(kGameTextCap - 1 == 63);  // combat/logic.h kTextMax
 static_assert(kEffectBlockMax == 0x3FF);  // combat/logic.h kEffectBlockMax
 static_assert(kGameHashMul == 53);  // combat/logic.cpp GameHash 的乘数
-static_assert(kEffectListKillEnemyTypes == 4);  // combat/logic.cpp kLists 的 .kill_enemy_types
-static_assert(kEffectListBuffIds == 8);  // combat/logic.cpp kLists 的 .buff_ids
-static_assert(kEffectListSummonMonsters == 4);  // combat/logic.cpp kLists 的 .summon_monsters
-static_assert(kEffectListSummonRanks == 4);  // combat/logic.cpp kLists 的 .summon_ranks
-static_assert(kEffectListSetMonsterClassIds == 8);  // combat/logic.cpp kLists 的 .set_monster_class_ids
 static_assert(IndexOf(kEnumRuleNames, "actorStatus") == 13);  // combat/combat.cpp 规则类型 13
 static_assert(IndexOf(kEnumRuleNames, "is_actor_status") == 42);  // combat/combat.cpp 规则类型 42
 static_assert(IndexOf(kEnumStatNames, "combat_stat_add") == 2);  // combat/logic.cpp ValidateSubStat 的 case 2

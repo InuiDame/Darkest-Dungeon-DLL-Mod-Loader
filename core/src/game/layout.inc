@@ -18,6 +18,7 @@
 //                  每一项的检查见 tools/ddupdate/records.py 的 COVERAGE
 //   deps   依赖表：这一项失效时受影响的服务和主题，空格分隔。词汇：
 //            core             DDCore 整体（ADR 0006 的必需项）       loader         加载器的早期 hook
+//            loader.version_ui 加载器在主菜单显示自己的版本号（loader/version_ui.h，加载器自己核对，DDCore 不管）
 //            events.native    原生事件桥（native.* 和映射的主题）    events.query   Query 桥（query.*）
 //            pvp              PvP 判定（所有 .pre 主题、Query 写回、combat 写操作的前提）
 //            game.actor       actor 句柄（from_pointer/find/resolve，以及一切按句柄解析 actor 的能力）
@@ -91,13 +92,19 @@
 //                              允许 accept 时人工声明这一项（确认机制的最后一种方式，只给 NONE 项），理由写为什么候选运行和反汇编复核
 //                              都确认不了、为什么可以接受人工核实。accept 的输出和确认记录单独列出人工声明的项。U1 修复 FF 的标记是
 //                              提案，用户审定（docs/08-handoff.md 的待定事项），删掉一行就收回
+// DD_PROTO(id, "参数种类")（U1 第四轮修复 FG，审核 D 的 D2-B2、D1-S4；只给 Python 用，C++ 展开成空）
+//                              原型项（Proto<函数>）对应的游戏函数实际的参数，按次序空格分隔：i 整数类（指针、整数、bool，前 4 个在
+//                              rcx/rdx/r8/r9）、f 浮点（float/double，前 4 个在 xmm0-3）；最后一个可以是 ...（变参）；没有参数写空串。
+//                              第 5 个起在栈上，函数入口处是 [rsp+28h]、[rsp+30h]……。返回值不写。COUNT 的值是 C++ 转发或传入的
+//                              个数，可以多于这里（例如 detour 原样转发 4 个整数寄存器、游戏函数没有参数），不能少于固定参数的个数。
+//                              tools/ddupdate 的原型检查（proto，FH）按它核对函数入口到第一个 call/ret 之间读的参数寄存器和栈参数
 // DD_POSITIONAL(id, "说明")（同上）
 //                              RUNTIME 项的运行时依据只按位置匹配（例如逐字段复制里按次序取一条），不绑定这个字段的语义：两个
 //                              同形状的相邻字段换序时依据照样成立、值是错的。同组有变化时它和 NONE、OFFLINE 项一样升级（verify
 //                              列进「同组有变化」，repair 报需要人工或者在修复后要求确认，accept 要求逐项确认）
 //
 // ---- 约定（用上面的格式登记，不是新的格式）----
-// 原型项 Proto<函数>：COUNT，值是 C++ 声明并转发（hook 的 detour）或传入（调用游戏函数）的参数个数，说明里写全原型；
+// 原型项 Proto<函数>：COUNT，值是 C++ 声明并转发（hook 的 detour）或传入（调用游戏函数）的参数个数，说明里写全原型，DD_PROTO 写参数种类；
 //   代码里用 static_assert(layout::kArgs<函数指针类型> == layout::kProto...) 和函数指针类型绑定（layout.h）。特征码命中、
 //   依据成立都不代表参数没变，运行时核对不了，一律 NONE。按 ADR 0036 装 hook、调用游戏函数算「写」，依赖表写用到它的能力
 //   和主题，未知版本上它们停用。
@@ -145,6 +152,9 @@
 #endif
 #ifndef DD_ATTEST
 #define DD_ATTEST(id, text)
+#endif
+#ifndef DD_PROTO
+#define DD_PROTO(id, kinds)
 #endif
 
 // ============================================================================
@@ -320,10 +330,22 @@ DD_EVIDENCE(SlotRemoveBuffs, HeroVtable, VSLOT_VALUE, 0, FUNC, 0, "48 81 C1 ?? ?
 // 规则类型的数值来自 EnumRule 的名字表（actorStatus、is_actor_status），不单独登记
 
 // 宽度（U1 修复 FA）：combat 按固定宽度读写 Instance 和 GroupEntry（G_FillDefinition、ReadEntry、谓词）
-DD_LAYOUT(InstScalarSize, SIZE, 4, OPT, NONE, "combat.buff_read combat.buff_add combat.buff_define combat.buff_remove combat.rule topic:buff.*")
-DD_UNVERIFIED(InstScalarSize, "Instance 的 stat_type、duration、duration_type、source、sourcedata、rule_type、target 按 int32，amount、rule_float 按 float，sub_type、id、rule_string 的哈希按 uint32 读写。复制构造逐字段 mov r32 复制（InstSubHash 等的依据带着这一串复制），BuffRuleActive 用 movss 读 rule_float；宽度变了时这些依据通常对不上，单独登记让人工核实清单列出它")
-DD_LAYOUT(InstFlagSize, SIZE, 1, OPT, NONE, "combat.buff_read combat.buff_define combat.rule")
-DD_UNVERIFIED(InstFlagSize, "false_rule、remove_if_not_active、remove_on_battle_complete 按 1 字节读写（复制构造用 movzx / mov r8 复制 +0x60、+0xAC、+0xAD，InstId、InstRemoveInactive 等的依据带着这几条）")
+// Instance 的 stat_type、duration、duration_type、source、sourcedata、rule_type、target 按 int32，amount、rule_float 按 float，sub_type、
+// id、rule_string 的哈希按 uint32 读写（C++ 里 static_assert 成 4）。U1 第四轮修复续 FI（fh-report 第 3.2 节）：原来是 NONE，范围检查分不出
+// 邻近的错值、值 4 又不能反汇编复核。现在由两对相邻、各自有语义依据（不是位置型）的字段的距离推出：构造函数给 duration（InstDuration）
+// 写 -1 之后给 duration_type 写 9，duration_type 的位移 = InstDuration + 宽度；BuffRuleActive 读完 rule_type（InstRule）比较 false_rule，
+// false_rule 的位移 = InstRule + 宽度。宽度换成 2 或 8 时期望值变成 0x4E / 0x54、0x5E / 0x64，依据不成立；两个字段之间插了别的字段时
+// 同样不成立（停用，方向安全）。依据读的位移和 InstDurationType、InstFalseRule 的依据是同一条指令
+DD_LAYOUT(InstScalarSize, SIZE, 4, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define combat.buff_remove combat.rule topic:buff.*")
+DD_EVIDENCE(InstScalarSize, BuffInstanceCtor, TARGET, 0, FUNC, 0, "48 C7 41 ?? 09 00 00 00 89 79 ??", 3, U8, 1, InstDuration, 0)
+DD_EVIDENCE(InstScalarSize, BuffRuleActive, TARGET, 0, FUNC, 0, "41 80 7F ?? 00 74 ??", 3, U8, 1, InstRule, 0)
+// false_rule、remove_if_not_active、remove_on_battle_complete 按 1 字节读写。U1 第四轮修复续 FI：复制构造里 false_rule 的单字节复制
+// （movzx eax,byte [rdx+X]; mov [rcx+X],al）紧跟着 id 的 4 对 movups，第一条依据把这条字节复制绑到 false_rule（InstFalseRule 有 BuffRuleActive
+// 里的语义依据），第二条读 id 第一条 movups 的位移 = InstFalseRule + 宽度。宽度换成 4 时期望 0x64，依据不成立；字节复制换成 dword 复制
+// （8B 42 / 89 41）时模式不命中
+DD_LAYOUT(InstFlagSize, SIZE, 1, OPT, RUNTIME, "combat.buff_read combat.buff_define combat.rule")
+DD_EVIDENCE(InstFlagSize, BuffInstanceCopy, TARGET, 0, FUNC, 0, "0F B6 42 ?? 88 41 ?? 0F 10 42 ?? 0F 11 41 ?? 0F 10 4A ?? 0F 11 49 ?? 0F 10 82 ?? ?? ?? ?? 0F 11 81 ?? ?? ?? ?? 0F 10 8A ?? ?? ?? ?? 0F 11 89 ?? ?? ?? ?? 8B 82 ?? ?? ?? ?? 89 81 ?? ?? ?? ??", 3, U8, 0, InstFalseRule, 0)
+DD_EVIDENCE(InstFlagSize, BuffInstanceCopy, TARGET, 0, FUNC, 0, "0F B6 42 ?? 88 41 ?? 0F 10 42 ?? 0F 11 41 ?? 0F 10 4A ?? 0F 11 49 ?? 0F 10 82 ?? ?? ?? ?? 0F 11 81 ?? ?? ?? ?? 0F 10 8A ?? ?? ?? ?? 0F 11 89 ?? ?? ?? ?? 8B 82 ?? ?? ?? ?? 89 81 ?? ?? ?? ??", 10, U8, 1, InstFalseRule, 0)
 DD_LAYOUT(BuffGuidSize, SIZE, 4, OPT, NONE, "combat.buff_read combat.buff_add combat.buff_remove combat.effect_apply topic:buff.*")
 DD_UNVERIFIED(BuffGuidSize, "buff 的 guid 都按 uint32：GroupEntry+0 的组 guid、Actor 的下一个组 guid（槽位 13 用 mov r15d 读，SlotAddBuff 的依据）、槽位 13 的返回值 eax、ApplyEffect 结果里的 vector<uint32>（FreeU32Vector 按 4 字节元素算）")
 
@@ -455,7 +477,9 @@ DD_UNVERIFIED(EffectReadSize, "effect_get 一次读出的前缀长度（覆盖�
 // 现在 DDCore 调 ApplyEffect 时用 kEffectApplyResultBuffer 字节的缓冲加哨兵（combat.cpp 的 G_ApplyEffect），大小算错也不越界；
 // 这一项每次 accept 都要确认：候选模式下 ApplyEffect 的填充和哨兵检查（LAYOUT-RECORD），或者反汇编复核
 DD_LAYOUT(EffectApplyResultSize, SIZE, 0x20, OPT, NONE, "combat.effect_apply")
-DD_UNVERIFIED(EffectApplyResultSize, "候选模式下 DDCore 的 G_ApplyEffect 把 0x100 字节的缓冲填成 0xA5、末尾放哨兵，调用后看游戏写到的最高字节（填充检查）和哨兵（越界检查），记成 LAYOUT-RECORD（check=apply_result_extent）；或者反汇编复核 ApplyEffect（4CB4D0）的全部出口前写结果对象的指令，最高的写入 +位移+宽度 不超过这个值。调用方都把结果对象放在栈上、没有 new，清零那一段只能当佐证（结尾加的成员可以不清零，审核 C 的阻断 2）")
+DD_UNVERIFIED(EffectApplyResultSize, "候选模式下 DDCore 的 G_ApplyEffect 把 0x100 字节的缓冲填成 0xA5、末尾放哨兵，调用后看游戏写到的最高字节（填充检查）和哨兵（越界检查），记成 LAYOUT-RECORD（check=apply_result_extent；只覆盖这次调用走到的分支）；或者反汇编复核：ApplyEffect（4CB4D0）开头的清零，加上 EffectApplyInternal（4C5050，经第 11 个参数 r13 写 [r13]..[r13+3]）、EffectAddBuff（4CA390，往 +8 的 vector 追加）里经结果引用的全部写入，最高的写入 +位移+宽度 不超过这个值。调用方都把结果对象放在栈上、没有 new，清零那一段只能当佐证（结尾加的成员可以不清零，审核 C 的阻断 2）")
+// 反汇编复核关联到实际写成员的两个函数（审核 D 的 D2-S1：组里只有 ApplyEffect，它只清零、把指针传下去）
+DD_FUNC(EffectApplyResultSize, EffectApplyInternal, EffectAddBuff)
 DD_LAYOUT(EffectApplyResultGuids, OFFSET, 0x08, OPT, RUNTIME, "combat.effect_apply")
 DD_EVIDENCE(EffectApplyResultGuids, ApplyEffect, TARGET, 0, FUNC, 0, "89 11 48 89 51 ?? 48 89 51 10 48 89 51 18 C7 45 ?? 01 00 00 00", 5, U8, 1, NONE, 0)
 // 宽度（U1 修复 FA）：effect_get 按固定宽度读 Effect
@@ -621,18 +645,11 @@ DD_NAMES(EffectTargets,
     "performer_adjacent_random", "performer_adjacent_front", "performer_adjacent_behind", "performer_adjacents", "target_adjacent_random", "target_adjacent_front",
     "target_adjacent_behind", "target_adjacents", "other_trinket")
 DD_UNVERIFIED(EffectTargets, "游戏的 EffectTarget 名字表（2AD58F0，静态初始化 9C560），更新后对照核对")
-// .effects.darkest 列表字段的项数：4F02D0 读 .kill_enemy_types、.summon_monsters、.summon_ranks（各 4 个）和 .buff_ids、
-// .set_monster_class_ids（各 8 个）；某一项以块的最后一个字符（一个引号）开头时游戏算出 0 的缓冲大小交给 strncpy_s，进程被终止
-DD_LAYOUT(EffectListKillEnemyTypes, COUNT, 4, OPT, NONE, "combat.effect_define")
-DD_UNVERIFIED(EffectListKillEnemyTypes, "4F02D0 的反编译（knowledge/dd1/combat.md 的「Effect」），更新后对照核对")
-DD_LAYOUT(EffectListBuffIds, COUNT, 8, OPT, NONE, "combat.effect_define")
-DD_UNVERIFIED(EffectListBuffIds, "4F02D0 的反编译（knowledge/dd1/combat.md 的「Effect」），更新后对照核对")
-DD_LAYOUT(EffectListSummonMonsters, COUNT, 4, OPT, NONE, "combat.effect_define")
-DD_UNVERIFIED(EffectListSummonMonsters, "4F02D0 的反编译（knowledge/dd1/combat.md 的「Effect」），更新后对照核对")
-DD_LAYOUT(EffectListSummonRanks, COUNT, 4, OPT, NONE, "combat.effect_define")
-DD_UNVERIFIED(EffectListSummonRanks, "4F02D0 的反编译（knowledge/dd1/combat.md 的「Effect」），更新后对照核对")
-DD_LAYOUT(EffectListSetMonsterClassIds, COUNT, 8, OPT, NONE, "combat.effect_define")
-DD_UNVERIFIED(EffectListSetMonsterClassIds, "4F02D0 的反编译（knowledge/dd1/combat.md 的「Effect」），更新后对照核对")
+// .effects.darkest 列表字段的项数（4F02D0 读 .kill_enemy_types、.summon_monsters、.summon_ranks 各 4 个，.buff_ids、
+// .set_monster_class_ids 各 8 个）不再登记：U1 第四轮修复续 FI 去掉了 EffectList* 五项。DDCore 的护栏（combat/logic.cpp 的
+// ListCrashes）不再按游戏读的项数检查，而是从键往后一直查到块尾，项数怎么变都不会漏掉「某一项以块尾的引号开头、进程被终止」的文本，
+// 这几个值和 DDCore 无关了（原来更新后确认不了：.kill_enemy_types 是展开的 4 次复制，没有可读的上限；另外几个是 4、8 的小立即数，
+// 反汇编复核不认）。项数本身仍记在 knowledge/dd1/combat.md 的「Effect」
 // 块的最大长度：2904D0 用 strncpy_s(reader, 0x400, 块, 块长) 复制，块长 >= 0x400 时进程被 CRT 终止
 DD_LAYOUT(EffectBlockMax, SIZE, 0x3FF, OPT, NONE, "combat.effect_define")
 DD_UNVERIFIED(EffectBlockMax, "2904D0 的 strncpy_s 缓冲大小 0x400 减 1（knowledge/dd1/combat.md 的「Effect」），更新后对照核对")
@@ -640,8 +657,14 @@ DD_UNVERIFIED(EffectBlockMax, "2904D0 的 strncpy_s 缓冲大小 0x400 减 1（k
 DD_LAYOUT(GameHashMul, CONST, 53, OPT, NONE, "combat.buff_read combat.buff_add combat.buff_remove combat.buff_define combat.effect_get combat.effect_apply combat.effect_define combat.rule")
 DD_UNVERIFIED(GameHashMul, "游戏的哈希函数（knowledge/dd1/combat.md）；查 Buff 库和 effect map 的运行核对（test_combat）对不上时全部找不到")
 // Buff、Effect、技能的 id 和字符串字段是 char[64]（SDK 的 DD_COMBAT_TEXT 和它相等）
-DD_LAYOUT(GameTextCap, SIZE, 0x40, OPT, NONE, "combat.buff_read combat.buff_add combat.buff_define combat.effect_get combat.skill combat.rule")
-DD_UNVERIFIED(GameTextCap, "Instance 的 sub_type（+0x04）到它的哈希（+0x44）、id（+0x61）到哈希（+0xA4）都隔 0x40 字节（knowledge/dd1/combat.md 的「Buff」）")
+// U1 第四轮修复续 FI（fh-report 第 3.2 节）：原来是 NONE（关联函数里没有合格的指令）。Instance 的复制构造按 16 字节一条 movups 复制 char 数组，
+// 一串 movups 的个数就是数组的长度：sub_type（InstSubType 起，位移 1 字节）和 rule_string（InstRuleString 起，位移 4 字节）都是 4 对
+// movups、紧跟一条 dword 复制（各自的哈希）。两条依据把位移全写成 ??，读最后一条 movups 的位移 = 起点 + 长度 - 0x10：长度换成 0x30、0x50
+// 时 4 对的模式要么不命中、要么错开一对命中，读到的值都不符。第二条依据带上哈希后面紧跟的下一串 movups（+0xF8 的 char[64]）区分开
+// id、+0xF8 两串同形状的复制。写入还有护栏（combat.cpp 的 PutText）：写字符串不越过同一个 Instance 里下一个运行时核对的字段（它的哈希）
+DD_LAYOUT(GameTextCap, SIZE, 0x40, OPT, RUNTIME, "combat.buff_read combat.buff_add combat.buff_define combat.effect_get combat.skill combat.rule")
+DD_EVIDENCE(GameTextCap, BuffInstanceCopy, TARGET, 0, FUNC, 0, "0F 10 42 ?? 0F 11 41 ?? 0F 10 4A ?? 0F 11 49 ?? 0F 10 42 ?? 0F 11 41 ?? 0F 10 4A ?? 0F 11 49 ?? 8B 42 ?? 89 41 ??", 31, U8, 1, InstSubType, -0x10)
+DD_EVIDENCE(GameTextCap, BuffInstanceCopy, TARGET, 0, FUNC, 0, "0F 10 82 ?? ?? ?? ?? 0F 11 81 ?? ?? ?? ?? 0F 10 8A ?? ?? ?? ?? 0F 11 89 ?? ?? ?? ?? 0F 10 82 ?? ?? ?? ?? 0F 11 81 ?? ?? ?? ?? 0F 10 8A ?? ?? ?? ?? 0F 11 89 ?? ?? ?? ?? 8B 82 ?? ?? ?? ?? 89 81 ?? ?? ?? ?? 0F 10 82 ?? ?? ?? ?? 0F 11 81 ?? ?? ?? ??", 52, U32, 1, InstRuleString, -0x10)
 
 // ============================================================================
 // 事件系统（events/system.cpp），依据见 knowledge/dd1/events.md
@@ -701,7 +724,7 @@ DD_LAYOUT(TargetCrit, OFFSET, 0x11, OPT, RUNTIME, "topic:hit.*")
 DD_EVIDENCE(TargetCrit, ApplyHit, TARGET, 0, FUNC, 0, "49 8B 30 41 80 78 ?? 00 74 ??", 6, U8, 1, NONE, 0)
 // 宽度（U1 修复 FA）
 DD_LAYOUT(HitDataScalarSize, SIZE, 4, OPT, NONE, "topic:hit.*")
-DD_UNVERIFIED(HitDataScalarSize, "目标数据的伤害（TargetDamage）按 float 读（movss，TargetDamage 的依据就是这条），是否命中、是否暴击（TargetHit、TargetCrit）按 1 字节读（cmp byte）；test_events 的 hit.* 运行核对")
+DD_UNVERIFIED(HitDataScalarSize, "目标数据的伤害（TargetDamage）按 float 读写（hit.pre 写回伤害；movss，TargetDamage 的依据就是这条），是否命中、是否暴击（TargetHit、TargetCrit）按 1 字节读（cmp byte）。U1 第四轮修复续 FI 的区分检查（DDCore，候选模式，战斗里）：ApplyHit（5BA5F5）把目标数据 +8 原样 movss 进 xmm2，调用目标的槽位 50（伤害）；DDCore 在调用原函数前记下按 float 读到的 +TargetDamage 的位模式，同一次 ApplyHit 里目标第一次进槽位 50 时比较伤害参数（check=apply_hit_damage_arg，不是 0 才记）。字段换成 double、int 或者偏移不对时，游戏换算出的参数和我们按 float 读的位模式不同")
 DD_LAYOUT(BattleIntSize, SIZE, 4, OPT, NONE, "game.battle game.actor topic:battle.round.*")
 DD_UNVERIFIED(BattleIntSize, "Battle 的状态（BattleState）、回合数（BattleRound）、怪物 guid 计数（BattleGuidCounter）按 int32 读；后两项的依据是 32 位的 inc dword，宽度变了时模式对不上")
 
@@ -792,7 +815,7 @@ DD_UNVERIFIED(ProtoListenerAdd, "void* ListenerListData::Add(ListData* rcx, Base
 DD_LAYOUT(ProtoQueryListenerAdd, COUNT, 2, OPT, NONE, "events.query")
 DD_UNVERIFIED(ProtoQueryListenerAdd, "void* ListenerListData<Query>::Add(ListData* rcx, BaseListener* rdx)（43EE90），和 ListenerAdd 同形")
 DD_LAYOUT(ProtoStdFuncDoCall, COUNT, 2, OPT, NONE, "events.native events.query combat.buff_remove")
-DD_UNVERIFIED(ProtoStdFuncDoCall, "游戏经 std::function 实现的虚表调用我们伪造的实现（system.cpp 的 kImplVtableStorage、combat.cpp 的 kPredVtable）：_Copy(this, void*)、_Move(this, void*)、_Do_call(this, 参数)、_Target_type(this)、_Delete_this(this, bool)、_Get(this)，MSVC 的声明；值是 _Do_call 的参数个数。Event/Query 的派发调用 _Do_call 后 cmp eax,1（StdFuncImplVtableSlots 的依据），谓词的 _Do_call 返回 bool")
+DD_UNVERIFIED(ProtoStdFuncDoCall, "游戏经 std::function 实现的虚表调用我们伪造的实现（system.cpp 的 kImplVtableStorage、combat.cpp 的 kPredVtable）：_Copy(this, void*)、_Move(this, void*)、_Do_call(this, 参数)、_Target_type(this)、_Delete_this(this, bool)、_Get(this)，MSVC 的声明；值是 _Do_call 的参数个数。Event/Query 的派发调用 _Do_call 后 cmp eax,1（StdFuncImplVtableSlots 的依据），谓词的 _Do_call 返回 bool。U1 第四轮修复续 FI 的护栏：原型变了（少传、多传、隐藏的返回值指针挤占 rcx/rdx）时我们拿到的是错的参数，DDCore 每次先核对再用——this 要是我们自己的实现对象（虚表等于我们的表、对象登记过），事件和 Query 的参数要指向一个对象、它虚表 -1 的 COL 所指的类型（或者它的某个基类）正是这个 listener 的 T，删除谓词的参数要正好是这个 actor 的 buff 表里的一个元素（在 [first, last) 里、和 first 差 BuffEntrySize 的整数倍）；不成立时不读、不写，事件桥这一类型停用，buff_remove 停用。候选模式另记 do_call_payload_class（参数的 RTTI 类型对上）")
 // 伪造 Listener 虚表（system.cpp 的 ForgeListenerVtable，游戏没有现成 Listener<T> 虚表的类型用）：按 MSVC x64 RTTI 的结构写
 // COL、CHD、两个 BCD（字段都是相对映像基址的 int32），虚表只填槽 0
 DD_LAYOUT(RttiTypeDescriptorName, OFFSET, 0x10, OPT, NONE, "events.native events.query")
@@ -950,8 +973,10 @@ DD_LAYOUT(QyProvisionIsItemTooltipsEnabled_enabled, OFFSET, 0x08, OPT, NONE, "to
 DD_UNVERIFIED(QyProvisionIsItemTooltipsEnabled_enabled, "test_events")
 DD_LAYOUT(QyProvisionSupplyBuff_items_first, OFFSET, 0x08, OPT, NONE, "topic:query.ProvisionSupplyBuffQuery")
 DD_UNVERIFIED(QyProvisionSupplyBuff_items_first, "test_events")
+// U1 第四轮修复续 FI：游戏没有这个 Query 的派发点（docs/07-event-coverage.md），DDCore 不再把 interest 当可写字段（system.cpp 的 QueryDefs），
+// 只读、按第 1 条用户决定走人工声明
 DD_LAYOUT(QyTownGoldInterestBuff_interest, OFFSET, 0x08, OPT, NONE, "topic:query.TownGoldInterestBuffQuery")
-DD_UNVERIFIED(QyTownGoldInterestBuff_interest, "test_events")
+DD_UNVERIFIED(QyTownGoldInterestBuff_interest, "test_events（现在的版本没有派发点，收不到）")
 DD_LAYOUT(QyTownVisitIdleStressBuff_stress_relief, OFFSET, 0x08, OPT, NONE, "topic:query.TownVisitIdleStressBuffQuery")
 DD_UNVERIFIED(QyTownVisitIdleStressBuff_stress_relief, "test_events")
 DD_LAYOUT(QyTownVisitIdleStressBuff_flag, OFFSET, 0x0C, OPT, NONE, "topic:query.TownVisitIdleStressBuffQuery")
@@ -1015,7 +1040,26 @@ DD_UNVERIFIED(UgcObjectId, "P3 探针 probe_p3 的运行核对；读出的 name/
 DD_LAYOUT(ProtoUpdateStateInternal, COUNT, 1, OPT, NONE, "core")
 DD_UNVERIFIED(ProtoUpdateStateInternal, "每帧 hook：void Darkest::UpdateStateInternal(App* rcx)（3DCE10），detour 按 1 个参数转发；更新后在 dd_disasm 里看入口和调用点的参数用法")
 DD_LAYOUT(ProtoCreateAppSystems, COUNT, 1, OPT, NONE, "loader")
-DD_UNVERIFIED(ProtoCreateAppSystems, "早期 hook：void* Darkest::CreateAppSystems(App* rcx)（3E9320），加载器的 detour（loader/early_hook.h）按 1 个参数转发；加载器不读布局清单，更新后人工核实")
+DD_UNVERIFIED(ProtoCreateAppSystems, "早期 hook：void* Darkest::CreateAppSystems(App* rcx)（3E9320），加载器的 detour（loader/early_hook.h）按 1 个参数转发；加载器不核对原型，更新后按 DD_PROTO 的原型检查或人工核实")
+
+// ============================================================================
+// 加载器在主菜单显示版本号（loader/version_ui.h，U1 第四轮修复 FG，审核 D 的 D3-S1）。特征码 BuildNumberCall、BuildNumberFormat 在
+// signatures.inc（LOADER）。加载器在 DllMain 里只扫这两条、求值下面这些依据（和 DDCore 同一份 layout_check.cpp），全部成立才把
+// 那一条 call 的 rel32 换成跳板：call 的目标确实是格式化函数、第一条 lea 引用的确实是 str_build_number、容量是这个值。DDCore 不扫
+// LOADER 特征码，这些依据在 DDCore 里没法求值，按 loader.version_ui 归给加载器、不记警告（BuildGate）
+// ============================================================================
+// 第一条 lea 引用的本地化键：命中位置 +3 的 rip 位移指向 .rdata 里的 "str_build_number"（变异样本 v_string 改指别的键时不成立）
+DD_EVIDENCE(BuildNumberCall, BuildNumberCall, TARGET, 0, ENTRY, 0, "73 74 72 5F 62 75 69 6C 64 5F 6E 75 6D 62 65 72 00", 0, NONE, 0, NONE, 0)
+// 要换 rel32 的那条 call 在调用序列里的偏移：命中 + 这个值处是 E8，目标是 BuildNumberFormat（后面跟着 mov ebx,[rip+X] 当界标）
+DD_LAYOUT(BuildNumberCallOffset, OFFSET, 46, OPT, RUNTIME, "loader.version_ui")
+DD_EVIDENCE(BuildNumberCallOffset, BuildNumberCall, HIT_VALUE, 0, ENTRY, 0, "E8 ?? ?? ?? ?? 8B 1D ?? ?? ?? ??", 1, REL32, 0, BuildNumberFormat, 0)
+// 栈缓冲的容量：mov r8d,100h 的立即数（加载器的 detour 按调用方传进来的容量追加，不超过它；这里核对调用点还是这一个大小）
+DD_LAYOUT(BuildNumberBufferSize, SIZE, 0x100, OPT, RUNTIME, "loader.version_ui")
+DD_EVIDENCE(BuildNumberBufferSize, BuildNumberCall, HIT, 0, ENTRY, 0, "48 8D 15 ?? ?? ?? ?? 48 8D 8D 30 01 00 00 E8 ?? ?? ?? ?? 44 8B 0D ?? ?? ?? ?? 41 B8 ?? ?? ?? ?? 48 8D 95 ?? ?? ?? ??", 28, U32, 1, NONE, 0)
+// 格式化函数的原型：detour 按 (rcx, rdx, r8d, r9d) 4 个整数寄存器转发（gate 直接 jmp 进原函数，栈上的变参区就是 detour 调用 gate
+// 时的那一份，这一处只用 r9 一个变参）
+DD_LAYOUT(ProtoBuildNumberFormat, COUNT, 4, OPT, NONE, "loader.version_ui")
+DD_UNVERIFIED(ProtoBuildNumberFormat, "主菜单版本号的 detour：char* 格式化(LocalizedString* rcx, char* 缓冲 rdx, int 容量 r8d, ...)（444CB0，变参，入口把 r8d、r9 存进 home 区、lea rax,[rsp+58h] 当 va_list），这一处调用只传一个 int 变参（r9d，构建号）；detour 按 4 个整数寄存器转发。更新后按 DD_PROTO 的原型检查（入口读的参数寄存器）和调用点（BuildNumberCall 的调用序列）核实")
 
 // ============================================================================
 // 组（DD_GROUP，U1 修复 FB，审核 A 的 S4；格式见文件开头）。tools/ddupdate 的 verify、repair、accept 用，运行时核对按组停用（U1 修复 FD）。
@@ -1104,6 +1148,7 @@ DD_GROUP(FnBattleAdvanceRound, "battle.round.* 的 hook 原型", BattleAdvanceRo
 DD_GROUP(FnCombatStartTurn, "battle.turn.* 的 hook 原型", CombatStartTurn, ProtoCombatStartTurn)
 DD_GROUP(FnUpdateStateInternal, "DDCore 每帧 hook 的原型", UpdateStateInternal, ProtoUpdateStateInternal)
 DD_GROUP(FnCreateAppSystems, "加载器早期 hook 的原型", CreateAppSystems, ProtoCreateAppSystems)
+DD_GROUP(FnBuildNumberFormat, "主菜单版本号 detour 的原型", BuildNumberFormat, ProtoBuildNumberFormat)
 
 // ============================================================================
 // 结构和字段的宽度（DD_STRUCT、DD_FIELDS，U1 修复 FC，审核 B 的阻断 2；格式见文件开头）。C++ 展开成空。verify 查同一结构里
@@ -1311,38 +1356,144 @@ DD_POSITIONAL(EffectQueue, "解析函数开头一串 lea 里按次序取")
 
 // ============================================================================
 // 反汇编复核关联的函数（DD_FUNC，U1 修复 FF，审核 C 的阻断 1；格式见文件开头）。组里的项自动关联组里特征码和 RUNTIME 项的函数，
-// 这里只补不在组里、又有特征码能找到函数的项
+// 这里只补不在组里、又有特征码能找到函数的项，或者组里的函数之外另有读写这一项的函数
 // ============================================================================
-DD_FUNC(EffectListKillEnemyTypes, ParseEffectFile)       // 4F02D0 解析时按这些上限读列表
-DD_FUNC(EffectListBuffIds, ParseEffectFile)
-DD_FUNC(EffectListSummonMonsters, ParseEffectFile)
-DD_FUNC(EffectListSummonRanks, ParseEffectFile)
-DD_FUNC(EffectListSetMonsterClassIds, ParseEffectFile)
+// U1 第四轮修复续 FI：InstTarget 是位置型项（复制构造里按次序取），同组有变化时要逐项确认，而组里依据所在函数之外的关联函数里没有
+// 读它的合格指令（docs/u1/fh-report.md 第 3.3 节）。Buff::Instance 的存档函数（BuffInstanceSave，4A9D00）按键名逐个写字段，
+// 4A9E35 mov eax,[rdi+0A8h] 后面紧跟 lea rdx,'target'，这是按语义读 target 的指令（离线版 497E70 同形）。Instance 的其余位置型项
+// 在存档函数里都是 lea r8,[rdi+X] 传地址（反汇编复核不认 lea），它们改由 probe_layout 的运行记录确认（records.py 的覆盖表）
+DD_FUNC(InstTarget, BuffInstanceSave)
 
 // ============================================================================
 // 允许人工声明的项（DD_ATTEST，U1 修复 FF，审核 C 的阻断 1；格式见文件开头）。候选运行确认不了（覆盖表里只有弱检查，或者写明不能
 // 用运行记录确认）、反汇编复核也用不上（原型、表、没有关联函数）的 NONE 项。这是 FF 的提案，用户审定之前不当作已批准
-// （docs/08-handoff.md 的待定事项、docs/u1/ff-report.md 的人工声明候选表），删掉一行就收回
+// （docs/08-handoff.md 的待定事项、docs/u1/ff-report.md 的人工声明候选表），删掉一行就收回。
+// U1 第四轮修复 FG（审核 D 的 D1-S4）：去掉了 QyLootDarknessBuff_result、QyTownGoldInterestBuff_interest（Query 回调可写，DDCore 按这个
+// 偏移写回）和 ProtoSaveSlotBackup、ProtoAppShutdown、ProtoCreateAppSystems（hook 的 detour 转发调用游戏函数，改用 DD_PROTO 的原型检查）。
+// 剩下的理由逐项写明 DDCore 用这一项时会不会写游戏内存、调用游戏函数。
+// U1 第四轮修复续 FI：收回 EffectReadSize（它在 Effect 组里，ParseEffectFile 4F287A 的 lea rcx,[rsi+438h] 可以反汇编复核，
+// fh-report 第 2 节），加上只读字段的 57 项（本段末尾）
 // ============================================================================
-DD_ATTEST(ProtoCreateAppSystems, "加载器的早期 hook，加载器不读布局清单；候选运行只看得到 detour 转发后返回（弱检查）。核实：入口和调用点只用 rcx")
-DD_ATTEST(ProtoAppShutdown, "detour 原样转发 rcx、rdx、r8、r9，只有栈上或浮点参数时才会出错；候选运行只看得到经过 detour（弱检查）。核实：入口不读栈参数和 xmm")
-DD_ATTEST(ProtoSaveSlotBackup, "detour 原样转发四个整数寄存器；候选运行只看得到返回（弱检查）。核实：入口不读栈参数和 xmm")
-DD_ATTEST(BuiltinStatus, "名字表，IsRuleActive 按名字的哈希比较，运行中看不到；覆盖表写明不能用运行记录确认。核实：dd_disasm 里逐个比较的立即数")
-DD_ATTEST(EffectTargets, "名字表，候选运行只核对项数（弱检查）。核实：EffectTarget 名字表（静态初始化）逐项对照")
-DD_ATTEST(EffectBlockMax, "strncpy_s 的缓冲大小，运行中看不到，函数没有特征码（不能反汇编复核）。核实：2904D0 一带的缓冲大小")
-DD_ATTEST(EffectReadSize, "effect_get 一次读的前缀，候选运行只看得到前缀可读（弱检查）。核实：Effect 对象不小于它（构造、复制的大小）")
-DD_ATTEST(QyTownGoldInterestBuff_interest, "游戏没有这个 Query 的派发点（docs/07-event-coverage.md），test_events 收不到、DDCore 也不会读到")
-DD_ATTEST(EvActivityOpened_activity, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvInventoryAddItem_inventory, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvInventoryAddItem_item, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvInventoryPreMerge_inventory, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvInventoryPreMerge_other, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvInventoryPostMerge_inventory, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvInventoryPostMerge_other, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvRaidFinishResults_results, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvRaidStart_raid, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(EvTownEventOnStartTownVisit_event, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(QyCurioInteractionBuff_curio, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(QyFindNonRosterHeroes_container, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(QyLootDarknessBuff_result, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
-DD_ATTEST(QyProvisionSupplyBuff_items_first, "只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(BuiltinStatus, "（影响写：combat.rule 注册规则时的护栏，表错时同名的内置状态判定会被插件接管、改变结算；DDCore 不按它写游戏内存）名字表，IsRuleActive 按名字的哈希比较，运行中看不到；覆盖表写明不能用运行记录确认。核实：dd_disasm 里 479F41 起逐个比较的哈希立即数")
+DD_ATTEST(EffectTargets, "（影响调用：combat.effect_define 调 ParseEffectFile 之前的护栏，表错时游戏解析到认不出的 .target 会弹 assert；DDCore 不按它写游戏内存）名字表，候选运行只核对项数（弱检查）。核实：EffectTarget 名字表（静态初始化 9C560）逐项对照")
+DD_ATTEST(EffectBlockMax, "（影响调用：combat.effect_define 调 ParseEffectFile 之前的护栏，值偏大时超长的块会让游戏被 CRT 终止；DDCore 不按它写游戏内存）strncpy_s 的缓冲大小，运行中看不到，函数没有特征码（不能反汇编复核）。核实：2904D0 一带的缓冲大小")
+DD_ATTEST(EvActivityOpened_activity, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryAddItem_inventory, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryAddItem_item, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPreMerge_inventory, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPreMerge_other, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPostMerge_inventory, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvInventoryPostMerge_other, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvRaidFinishResults_results, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvRaidStart_raid, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(EvTownEventOnStartTownVisit_event, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。只读的指针字段，候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(QyCurioInteractionBuff_curio, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。Query 里只读的指针字段（QueryDefs 里不可写），候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(QyFindNonRosterHeroes_container, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。Query 里只读的指针字段（QueryDefs 里不可写），候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+DD_ATTEST(QyProvisionSupplyBuff_items_first, "（只读：DDCore 只按这个偏移读出指针值交给脚本，不写游戏内存、不调用游戏函数；偏移错时脚本拿到别的值）。Query 里只读的指针字段（QueryDefs 里不可写），候选运行只看得到指针可读、对齐（弱检查）。核实：派发点构造负载时写这个偏移的指令")
+// ---- U1 第四轮修复续 FI：只读字段（用户 2026-12-10 的决定 1，fh-report 第 3.1 节）----
+// 下面这些项 DDCore 只读、读错只让脚本拿到错值（或者只让一项能力不可用），不写游戏内存、不调用游戏函数，候选运行只有弱检查、反汇编
+// 复核用不上。FI 逐项复核过 C++ 的用法（docs/u1/fi-report.md 第 3 节）：事件负载只经 ReadRaw 读进负载（原生事件没有写回），Query 的这几个
+// 字段在 QueryDefs 里不可写（写回只写可写字段），技能对象只给 skill_info，Effect 的宽度只给 effect_get 和 effect.* 负载，容量项只用来
+// 读定长字符串。复核发现会影响写的 ActorFloatSize（damage.final 写回生命）、ActorIdSize（actor 句柄解析）、BattleIntSize（战斗序号、
+// 怪物句柄）、BuffGuidSize（buff_remove 的谓词）没有加，交主线。用户审定之前不当作已批准，删掉一行就收回
+DD_ATTEST(EvActivityFinished_activity_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 town.activity.finish、native.ActivityFinishedEvent 的负载字段 activity_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvActivityOpened_flag, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 town.activity、native.ActivityOpenedEvent 的负载字段 flag，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvBuildingStateChanged_flag, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 town.building、native.BuildingStateChangedEvent 的负载字段 flag，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvBuildingStateChanged_name, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 town.building、native.BuildingStateChangedEvent 的负载字段 name，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvBuildingStateChanged_name_cap, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 town.building、native.BuildingStateChangedEvent 的负载字段 name（字符串的容量，只用于结构登记和候选模式的比较范围），dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvBuildingStateChanged_value, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 town.building、native.BuildingStateChangedEvent 的负载字段 value，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvEstateCurrencyChange_currency, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 estate.currency、native.EstateCurrencyChangeEvent 的负载字段 currency，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvEstateCurrencyChange_delta, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 estate.currency、native.EstateCurrencyChangeEvent 的负载字段 delta，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeartAttack_flag0, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.heartattack、native.HeartAttackEvent 的负载字段 flag0，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeartAttack_flag1, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.heartattack、native.HeartAttackEvent 的负载字段 flag1，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeartAttack_flag2, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.heartattack、native.HeartAttackEvent 的负载字段 flag2，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeartAttack_heart_attacks, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.heartattack、native.HeartAttackEvent 的负载字段 heart_attacks，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroDeath_hero_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.death、native.HeroDeathEvent 的负载字段 hero_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroDismissed_hero_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.dismiss、native.HeroDismissedEvent 的负载字段 hero_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroReachedDeathsDoor_damage_type, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.deathsdoor、native.HeroReachedDeathsDoorEvent 的负载字段 damage_type，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroReachedDeathsDoor_source_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.deathsdoor、native.HeroReachedDeathsDoorEvent 的负载字段 source_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroReachedDeathsDoor_source_type, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.deathsdoor、native.HeroReachedDeathsDoorEvent 的负载字段 source_type，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroRecruited_hero_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.recruit、native.HeroRecruitedEvent 的负载字段 hero_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroSkillUpgraded_hero_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.skill、native.HeroSkillUpgradedEvent 的负载字段 hero_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvHeroSkillUpgraded_skill_index, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.skill、native.HeroSkillUpgradedEvent 的负载字段 skill_index，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvInventoryAddItem_value, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 inventory.add、native.InventoryAddItemEvent 的负载字段 value，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvMonsterDeath_attacker_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.death、native.MonsterDeathEvent 的负载字段 attacker_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvMonsterDeath_class_field_cc, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.death、native.MonsterDeathEvent 的负载字段 class_field_cc，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvMonsterDeath_class_field_d0, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.death、native.MonsterDeathEvent 的负载字段 class_field_d0，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvMonsterDeath_damage_type, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.death、native.MonsterDeathEvent 的负载字段 damage_type，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvMonsterDeath_flag, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.death、native.MonsterDeathEvent 的负载字段 flag，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvMonsterDeath_monster_guid, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 actor.death、native.MonsterDeathEvent 的负载字段 monster_guid，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvPreOnStartTownVisit_flag, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 town.enter、native.PreOnStartTownVisitEvent 的负载字段 flag，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvQuirkApplied_hero_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.quirk、native.QuirkAppliedEvent 的负载字段 hero_id，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvQuirkApplied_kind, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.quirk、native.QuirkAppliedEvent 的负载字段 kind，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvQuirkApplied_quirk, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.quirk、native.QuirkAppliedEvent 的负载字段 quirk，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvQuirkApplied_quirk_cap, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 hero.quirk、native.QuirkAppliedEvent 的负载字段 quirk（字符串的容量，只用于结构登记和候选模式的比较范围），dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvTorchModified_delta, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 raid.torch、native.TorchModifiedEvent 的负载字段 delta，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvTorchModified_flag, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 raid.torch、native.TorchModifiedEvent 的负载字段 flag，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvTorchModified_torch_after, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 raid.torch、native.TorchModifiedEvent 的负载字段 torch_after，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(EvTorchModified_torch_before, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数。交给：主题 raid.torch、native.TorchModifiedEvent 的负载字段 torch_before，dd.on 回调和 DDEventsService 的 get_*）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造负载时写这个偏移的指令（knowledge/dd1/events.md 的字段表）")
+DD_ATTEST(QyInventoryExtraStackingLimit_arg, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它。交给：主题 query.InventoryExtraStackingLimitQuery 的负载字段 arg，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(QyInventoryExtraStackingLimit_item_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它。交给：主题 query.InventoryExtraStackingLimitQuery 的负载字段 item_id，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(QyInventoryReplacementEffectId_arg, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它。交给：主题 query.InventoryReplacementEffectIdQuery 的负载字段 arg，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(QyInventoryReplacementEffectId_item_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它。交给：主题 query.InventoryReplacementEffectIdQuery 的负载字段 item_id，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(QyIsDisabled_hero_id, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它。交给：主题 query.IsDisabledQuery 的负载字段 hero_id，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(QyLootDarknessBuff_arg, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它。交给：主题 query.LootDarknessBuffQuery 的负载字段 arg，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(QyLootDarknessBuff_light, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它。交给：主题 query.LootDarknessBuffQuery 的负载字段 light，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(QyTownGoldInterestBuff_interest, "（只读，错了只影响脚本拿到的值：DDCore 只按这个偏移读出值放进负载，不写游戏内存、不调用游戏函数；QueryDefs 里不可写，写回不碰它（游戏没有这个 Query 的派发点，U1 第四轮修复续 FI 起 DDCore 不再把它当可写字段，现在不可用）。交给：主题 query.TownGoldInterestBuffQuery 的负载字段 interest，只读）候选运行只有弱检查（范围、可读），反汇编复核用不上（负载不编组、没有关联函数）。核实：派发点构造 Query 时写这个偏移的指令")
+DD_ATTEST(SkillFriendly, "（只读，错了只影响脚本拿到的值：技能对象只给 combat.skill 读，不写游戏内存、不调用游戏函数。交给：skill_info 的 friendly（combat.cpp 的 SkillInfo，按 1 字节读））技能对象不编组、没有关联函数，候选运行的 hero_class_skills 对这一项是弱检查。核实：职业加载（487D80）写技能对象这些字段的指令")
+DD_ATTEST(SkillLevel, "（只读，错了只影响脚本拿到的值：技能对象只给 combat.skill 读，不写游戏内存、不调用游戏函数。交给：skill_info、skill_from_pointer 的 level，和 SkillInfo 按 id、等级在职业的技能表里找技能（找到的技能指针只用来读字段，不交给游戏函数））技能对象不编组、没有关联函数，候选运行的 hero_class_skills 对这一项是弱检查。核实：职业加载（487D80）写技能对象这些字段的指令")
+DD_ATTEST(SkillScalarSize, "（只读，错了只影响脚本拿到的值：技能对象只给 combat.skill 读，不写游戏内存、不调用游戏函数。交给：skill_info 按 int32 读 level（宽度））技能对象不编组、没有关联函数，候选运行的 hero_class_skills 对这一项是弱检查。核实：职业加载（487D80）写技能对象这些字段的指令")
+DD_ATTEST(SkillType, "（只读，错了只影响脚本拿到的值：技能对象只给 combat.skill 读，不写游戏内存、不调用游戏函数。交给：skill_info 的 type（char 数组，复制时截到 DD_COMBAT_TEXT））技能对象不编组、没有关联函数，候选运行的 hero_class_skills 对这一项是弱检查。核实：职业加载（487D80）写技能对象这些字段的指令")
+DD_ATTEST(EffectFlagSize, "（只读，错了只影响脚本拿到的值：effect_get 按 1 字节读 on_hit、on_miss、apply_once、queue、swap_source_and_target，effect.* 的 hook 按它读 swap 只决定负载里报哪一方是实际的执行者、目标，不写游戏内存、不调用游戏函数。交给：combat.effect_get 的 DDEffectInfo、主题 effect.pre/effect.post 的 performer/target）候选运行的 effect_flags 是弱检查，值 1 不能反汇编复核。核实：4F02D0 写这几个 bool 的 mov byte 指令")
+DD_ATTEST(EffectScalarSize, "（只读，错了只影响脚本拿到的值：effect_get 按 4 字节读 int、float 字段，不写游戏内存、不调用游戏函数。交给：combat.effect_get 的 DDEffectInfo）候选运行的 effect_scalars 是弱检查，值 4 不能反汇编复核。核实：4F02D0 按字段类型调用的读取函数（effect_field_types 只核对偏移归哪个读取函数）")
+DD_ATTEST(ClassIdCap, "（只读，错了只影响脚本拿到的值：actor_info 按这个容量读职业 id（要在容量里以 0 结尾，读不出就留空），不写游戏内存、不调用游戏函数。交给：game.actor_info 的 class_id）候选运行的 class_id_terminated 是弱检查，Steam 版关联函数里没有合格的指令。核实：职业加载写 id 的复制长度")
+DD_ATTEST(StorageDeviceNameCap, "（只读，不交给脚本：persist 服务按这个容量读当前 profile 的设备名、按设备名选自己的存储目录，不写游戏内存、不调用游戏函数。错值的后果：容量偏大时名字照样在 0 处结束，没有影响；偏小时设备名填满容量，U1 第四轮修复续 FI 的护栏按取不到设备名处理，persist 拒绝（不可用），不会让两个 profile 共用目录）候选运行的 device_name_terminated 是弱检查，Steam 版关联函数里没有合格的指令。核实：StorageManager 设备对象的名字数组大小")
+DD_ATTEST(UgcIdNameCap, "（只读，不写游戏内存、不调用游戏函数。交给：game.mods（DDGameInfoService 的 mod_count/mod_at：name、source、dir），DDLua 按它决定加载哪些 Mod 的 Lua 脚本。错值的后果：字符串在容量里没有 0 时这一项读不出，整个列表不可用或这个 Mod 按没找到处理；name、source 读错时启用列表和已安装列表读的是同一种错字节，对上的已安装 Mod 不止一个时按没找到处理（U1 第四轮修复续 FI 的护栏，mods.cpp），所以只会少加载、不会加载别的 Mod。启用列表、已安装 Mod 的 name（按这个容量读定长字符串，要在容量里以 0 结尾））候选运行的 installed_ugc_ids、installed_ugc_paths、applied_list_key 对这一项是弱检查，Steam 版关联函数里没有合格的指令。核实：UGCId、UGC 对象的数组大小（38EA40 一带）")
+DD_ATTEST(UgcIdSource, "（只读，不写游戏内存、不调用游戏函数。交给：game.mods（DDGameInfoService 的 mod_count/mod_at：name、source、dir），DDLua 按它决定加载哪些 Mod 的 Lua 脚本。错值的后果：字符串在容量里没有 0 时这一项读不出，整个列表不可用或这个 Mod 按没找到处理；name、source 读错时启用列表和已安装列表读的是同一种错字节，对上的已安装 Mod 不止一个时按没找到处理（U1 第四轮修复续 FI 的护栏，mods.cpp），所以只会少加载、不会加载别的 Mod。启用列表、已安装 Mod 的 source（UGCId 里 name 之后的偏移））候选运行的 installed_ugc_ids、installed_ugc_paths、applied_list_key 对这一项是弱检查，Steam 版关联函数里没有合格的指令。核实：UGCId、UGC 对象的数组大小（38EA40 一带）")
+DD_ATTEST(UgcIdSourceCap, "（只读，不写游戏内存、不调用游戏函数。交给：game.mods（DDGameInfoService 的 mod_count/mod_at：name、source、dir），DDLua 按它决定加载哪些 Mod 的 Lua 脚本。错值的后果：字符串在容量里没有 0 时这一项读不出，整个列表不可用或这个 Mod 按没找到处理；name、source 读错时启用列表和已安装列表读的是同一种错字节，对上的已安装 Mod 不止一个时按没找到处理（U1 第四轮修复续 FI 的护栏，mods.cpp），所以只会少加载、不会加载别的 Mod。source 的容量）候选运行的 installed_ugc_ids、installed_ugc_paths、applied_list_key 对这一项是弱检查，Steam 版关联函数里没有合格的指令。核实：UGCId、UGC 对象的数组大小（38EA40 一带）")
+DD_ATTEST(UgcListKeyCap, "（只读，不写游戏内存、不调用游戏函数。交给：game.mods（DDGameInfoService 的 mod_count/mod_at：name、source、dir），DDLua 按它决定加载哪些 Mod 的 Lua 脚本。错值的后果：字符串在容量里没有 0 时这一项读不出，整个列表不可用或这个 Mod 按没找到处理；name、source 读错时启用列表和已安装列表读的是同一种错字节，对上的已安装 Mod 不止一个时按没找到处理（U1 第四轮修复续 FI 的护栏，mods.cpp），所以只会少加载、不会加载别的 Mod。启用列表前面的键名 applied_ugcs_1_0 的容量（键名对不上时整个列表不可用））候选运行的 installed_ugc_ids、installed_ugc_paths、applied_list_key 对这一项是弱检查，Steam 版关联函数里没有合格的指令。核实：UGCId、UGC 对象的数组大小（38EA40 一带）")
+DD_ATTEST(UgcPathCap, "（只读，不写游戏内存、不调用游戏函数。交给：game.mods（DDGameInfoService 的 mod_count/mod_at：name、source、dir），DDLua 按它决定加载哪些 Mod 的 Lua 脚本。错值的后果：字符串在容量里没有 0 时这一项读不出，整个列表不可用或这个 Mod 按没找到处理；name、source 读错时启用列表和已安装列表读的是同一种错字节，对上的已安装 Mod 不止一个时按没找到处理（U1 第四轮修复续 FI 的护栏，mods.cpp），所以只会少加载、不会加载别的 Mod。已安装 Mod 的目录（读不出时按没找到目录处理））候选运行的 installed_ugc_ids、installed_ugc_paths、applied_list_key 对这一项是弱检查，Steam 版关联函数里没有合格的指令。核实：UGCId、UGC 对象的数组大小（38EA40 一带）")
+
+// ============================================================================
+// 原型项的参数种类（DD_PROTO，U1 第四轮修复 FG，审核 D 的 D2-B2、D1-S4；格式见文件开头）。按 knowledge/dd1 的反汇编和各项
+// DD_UNVERIFIED 里写的原型：i 整数类（指针、整数、bool），f 浮点，... 变参。函数的位置：Fn<函数> 组里的特征码；Hero/Monster 虚表
+// 槽位里的（ActorVtableSlots 组）按 HeroVtable、MonsterVtable 的槽号找；ProtoStdFuncDoCall 是游戏调用我们的实现，没有游戏函数的入口
+// 可查（只能看游戏的调用点），原型检查对它不适用
+// ============================================================================
+DD_PROTO(ProtoActorMaxStat, "i i i")                   // float (const Stat*, uint32 mask, bool clamp)
+DD_PROTO(ProtoBuffInstanceCopy, "i i")                 // Instance* (Instance* this, const Instance&)
+DD_PROTO(ProtoVectorDtor64, "i")                       // void (vector*)；VectorDtor64b 同形
+DD_PROTO(ProtoEhVectorDtor, "i i i i")                 // void (void* 数组, size_t 元素大小, size_t 个数, void (*)(void*))
+DD_PROTO(ProtoAddBuff, "i i i i")                      // 槽位 13：uint32 (Actor*, const Instance*, void*, bool refresh)
+DD_PROTO(ProtoRemoveBuffs, "i i")                      // 槽位 14：bool (Actor*, std::function<…>* 按值传)
+DD_PROTO(ProtoBuffLibraryIndex, "i i")                 // Instance& (map*, const uint32* key)
+DD_PROTO(ProtoBuffGroupAdd, "i i i")                   // void* (Group*, uint32 guid, const Instance*)
+DD_PROTO(ProtoBuffGroupErase, "i i i")                 // iterator* (Group*, iterator* 返回值, GroupEntry*)
+DD_PROTO(ProtoBuffDurationUpkeep, "i i i")             // (Actor*, void* 过滤, int 持续时间类型)
+DD_PROTO(ProtoBuffRuleActive, "i i i i i")             // bool (Actor*, const Instance*, const void*, Actor* 目标, const Skill* [rsp+28h])
+DD_PROTO(ProtoApplyEffect, "i i i i i f i f i i i i")  // EffectApplyResult* (out, prng&, performer, target, Effect*, float roll, bool crit, float scale, int source, uint32 sourcedata, bool, bool)
+DD_PROTO(ProtoPrngFloat, "i")                          // float (prng*)
+DD_PROTO(ProtoFreeU32Vector, "i")                      // void (vector<uint32>*)
+DD_PROTO(ProtoParseEffectFile, "i i")                  // void (const char* path, bool network)
+DD_PROTO(ProtoActorDamage, "i i f i i i i i")          // 槽位 50：void* (Actor*, prng*, float 伤害, const int* 类型, uint32 来源, const int* 来源类型, bool 暴击, void* 时间线)
+DD_PROTO(ProtoActorHeal, "i i f i i i i i")            // 槽位 51：float (Actor*, prng*, float 治疗量, Actor* 治疗者, int 来源, bool 可暴击, void* 输出, bool)
+DD_PROTO(ProtoActorStress, "i i f i i")                // 槽位 36：float (Actor*, prng*, float 压力, void* 来源, int 来源类型)
+DD_PROTO(ProtoActorPredicate, "i")                     // 槽位 40、43：bool (Actor*)
+DD_PROTO(ProtoConsumeHealthDamageBlock, "i i f")       // bool (Actor*, int 伤害类型, float 伤害)
+DD_PROTO(ProtoEffectApplyInternal, "i i i i i f i f i i i i i")  // void (prng*, performer, target, Effect*, item, float, bool, float, int, uint32, void* 结果, bool, bool)
+DD_PROTO(ProtoApplyHit, "i i i")                       // void (Battle*, AttackData*, TargetData*)
+DD_PROTO(ProtoApplyMiss, "i i i")                      // 同 ApplyHit
+DD_PROTO(ProtoActorDoAttackSkill, "i i i i")           // void (Battle*, Actor*, const Skill*, vector* 目标)
+DD_PROTO(ProtoActorDoSkillFriendly, "i i i i i")       // void (Battle*, Actor*, const Skill*, vector* 目标, bool)
+DD_PROTO(ProtoBattleAdvanceRound, "i")                 // void (Battle*)
+DD_PROTO(ProtoCombatStartTurn, "i i i")                // int (behaviors*, prng*, Actor*)
+DD_PROTO(ProtoListenerAdd, "i i")                      // void* (ListData*, BaseListener*)
+DD_PROTO(ProtoQueryListenerAdd, "i i")                 // 同上
+DD_PROTO(ProtoStdFuncDoCall, "i i")                    // 我们的 _Do_call(this, 参数)：游戏调用我们，原型检查不适用
+DD_PROTO(ProtoStorageQueueWrite, "i i i i i i i i i")  // (SM*, 句柄*, 设备名, 文件名, 缓冲, 大小 dword, 不用, byte, qword)
+DD_PROTO(ProtoStorageReadFile, "i i i i i i")          // uint32 (SM*, 设备名, 路径, 缓冲, 容量 dword, 解密 byte)
+DD_PROTO(ProtoSaveSlotBackup, "")                      // void ()：detour 原样转发 4 个整数寄存器（COUNT 4）
+DD_PROTO(ProtoAppShutdown, "")                         // void ()：同上
+DD_PROTO(ProtoUpdateStateInternal, "i")                // void (App*)
+DD_PROTO(ProtoCreateAppSystems, "i")                   // void* (App*)
+DD_PROTO(ProtoBuildNumberFormat, "i i i ...")          // char* (LocalizedString*, char* 缓冲, int 容量, ...)：detour 按 4 个整数寄存器转发

@@ -174,7 +174,7 @@ def gate_covers_groups(py, cpp, mode="known"):
                 gaps.append(f"组 {gid} 的成员 {member} 在 verify 的 JSON 里没有")
                 continue
             for word in deps:
-                if word in ("check", "loader"):
+                if word in ("check", "loader", "loader.version_ui"):
                     continue
                 if word.startswith("topic:"):
                     if word[6:] not in full_topics:

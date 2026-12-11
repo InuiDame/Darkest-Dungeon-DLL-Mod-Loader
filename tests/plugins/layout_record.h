@@ -3,6 +3,13 @@
 // exe SHA1、清单哈希、模式）取自 game_info 服务；只在 DDCore 按候选版本运行（layout_mode() 是 "candidate"）时写。
 // 清单项的值从 layout_check.cpp 的清单表里查（插件要把 core/src/game/layout_check.cpp 一起编进来）。
 // 解析和校验在 tools/ddupdate/records.py。
+// U1 第四轮修复 FG（审核 D 的 D2-N2）：值和检查用的常量来自插件自己编进去的清单，身份字段里的清单哈希却取自 DDCore；插件比 DDCore
+// 旧（或新）时一条记录里两样东西对不上。现在插件也编进清单哈希（xmake 的 dd.manifest_hash 规则，宏 DD_MANIFEST_SHA256），和 DDCore 的
+// 不同时不写任何记录、写一条 ERROR；每条记录另带 plugin_manifest_sha256（插件自己的），records.py 核对它和 manifest_sha256 相同。
+
+#ifndef DD_MANIFEST_SHA256
+#error "插件要用 xmake 的 dd.manifest_hash 规则编进清单哈希（DD_MANIFEST_SHA256）"
+#endif
 
 #include "../../core/src/game/layout_check.h"
 
@@ -59,12 +66,20 @@ public:
         run_ = gi->run_id();
         sha1_ = gi->exe_sha1();
         manifest_ = gi->manifest_sha256();
+        if (manifest_ != DD_MANIFEST_SHA256) {
+            *why = "插件编进去的清单哈希 " + std::string(DD_MANIFEST_SHA256).substr(0, 12) + "… 和 DDCore 的 " + manifest_.substr(0, 12) +
+                "… 不同（插件和 DDCore 不是同一份清单构建的），不写核对记录";
+            mismatch_ = true;
+            return false;
+        }
         game_ = static_cast<const DDGameService*>(dd.api()->query(DD_SERVICE_GAME, 2));
         active_ = true;
         return true;
     }
 
     bool Active() const { return active_; }
+    // Init 返回 false 是因为清单哈希和 DDCore 的不同（这时调用方要按错误记日志，不是「不在候选模式」）
+    bool ManifestMismatch() const { return mismatch_; }
 
     // 记录时在哪里：主菜单、城镇、地牢、战斗（只在主线程上分得出来，别的线程写 any）
     std::string Scene() const
@@ -106,7 +121,8 @@ public:
             }
             const int index = ddc::game::check::FindItem(item);
             line = "LAYOUT-RECORD {\"v\":1,\"run\":\"" + JsonEscape(run_) + "\",\"exe_sha1\":\"" + JsonEscape(sha1_) +
-                "\",\"manifest_sha256\":\"" + JsonEscape(manifest_) + "\",\"mode\":\"candidate\",\"label\":\"\",\"source\":\"" + source_ +
+                "\",\"manifest_sha256\":\"" + JsonEscape(manifest_) + "\",\"plugin_manifest_sha256\":\"" + DD_MANIFEST_SHA256 +
+                "\",\"mode\":\"candidate\",\"label\":\"\",\"source\":\"" + source_ +
                 "\",\"scene\":\"" + Scene() + "\",\"item\":\"" + JsonEscape(item) + "\",\"value\":" +
                 (index >= 0 ? std::to_string(ddc::game::check::Items()[static_cast<std::size_t>(index)].value) : std::string("null")) +
                 ",\"check\":\"" + JsonEscape(check) + "\",\"observed\":\"" + JsonEscape(observed) + "\",\"verdict\":\"" +
@@ -130,6 +146,7 @@ private:
     std::string sha1_;
     std::string manifest_;
     bool active_ = false;
+    bool mismatch_ = false;
     std::mutex mutex_;
     std::map<std::string, Seen> seen_;
 };

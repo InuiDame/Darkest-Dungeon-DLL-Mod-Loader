@@ -17,8 +17,10 @@ LAYOUT_FILE = PROJECT / "core" / "src" / "game" / "layout.inc"
 # 候选版本不是已知版本：known_builds 里没有它，基线、verify、accept 都按未知版本处理（ADR 0035「候选版本」）
 SIG_MACROS = ("DD_SIG", "DD_ENTRY", "DD_CHAIN_TARGET", "DD_RUNTIME_SELECT", "DD_KNOWN_BUILD", "DD_CANDIDATE_BUILD", "DD_DEPS")
 # DD_FUNC、DD_ATTEST（U1 修复 FF，只给 Python 用，C++ 展开成空）：确认机制用，见 layout.inc 开头和 confirm.py
+# DD_PROTO（U1 第四轮修复 FG，审核 D 的 D2-B2）：原型项的参数种类，给原型检查用，C++ 同样展开成空
 LAYOUT_MACROS = ("DD_LAYOUT", "DD_EVIDENCE", "DD_OFFLINE", "DD_UNVERIFIED", "DD_NAMES", "DD_VALUES", "DD_GROUP",
-                 "DD_STRUCT", "DD_FIELDS", "DD_POSITIONAL", "DD_FUNC", "DD_ATTEST")
+                 "DD_STRUCT", "DD_FIELDS", "DD_POSITIONAL", "DD_FUNC", "DD_ATTEST", "DD_PROTO")
+PROTO_KINDS = ("i", "f")  # DD_PROTO 的参数种类：i 整数类（指针、整数、bool），f 浮点；最后可以是 ...（变参）
 SHA1_RE = re.compile(r"[0-9a-f]{40}")
 
 SIG_KINDS = ("HOOK", "GLOBAL", "GLOBAL_ANY", "CODE")
@@ -37,6 +39,7 @@ VALUE_SYMBOLS = {"SRC_S": 1, "SRC_T": 2, "SRC_Y": 4}
 DEPENDENTS = {
     "core": "DDCore 整体（必需项，失效时 DDCore 停用，ADR 0006）",
     "loader": "加载器的早期 hook（CreateAppSystems），失效时 DDCore 不启动",
+    "loader.version_ui": "加载器在主菜单显示自己的版本号（loader/version_ui.h），失效时只是不显示，加载器自己核对，DDCore 不管",
     "events.native": "原生事件桥（native.* 和映射的语义主题）",
     "events.query": "Query 桥（query.*）",
     "pvp": "PvP 判定：所有 .pre 主题、Query 写回、combat 写操作在 PvP 时停用的前提",
@@ -83,7 +86,10 @@ class Sig:
     @property
     def need(self):
         """REQUIRED 和 LOADER 缺失时是必需项失效；OPT、ANCHOR 只影响依赖它的项。注意 LOADER 在这里也是 REQUIRED，
-        要区分加载器的特征码时看 required。"""
+        要区分加载器的特征码时看 required。U1 第四轮修复 FG（审核 D 的 D3-S1）：依赖表里没有 loader 的 LOADER（只有
+        loader.version_ui，主菜单版本号）缺失时只是不显示版本号，按 OPT 算。"""
+        if self.required == "LOADER" and self.has_deps and "loader" not in self.deps:
+            return "OPT"
         return "REQUIRED" if self.required in ("REQUIRED", "LOADER") else "OPT"
 
 
@@ -129,6 +135,7 @@ class Item:
     values: list | None = None
     funcs: list = field(default_factory=list)   # DD_FUNC：反汇编复核时这一项关联到的特征码（函数）或 RUNTIME 项（它的依据所在的函数）
     attest: str | None = None                   # DD_ATTEST：允许人工声明，清单写的理由
+    proto: list | None = None                   # DD_PROTO：原型项的参数种类（"i"、"f"，最后可以是 "..."），没有参数是 []
 
 
 @dataclass
@@ -571,6 +578,15 @@ def _load_layout(m, path):
                     raise ManifestError(f"DD_ATTEST 引用了不存在的清单项 {iid}")
                 m.items[iid].attest = _string(args[1], "理由")
                 continue
+            if name == "DD_PROTO":
+                if len(args) != 2:
+                    raise ManifestError("DD_PROTO 要原型项和参数种类")
+                if iid not in m.items:
+                    raise ManifestError(f"DD_PROTO 引用了不存在的清单项 {iid}")
+                if m.items[iid].proto is not None:
+                    raise ManifestError(f"{iid} 的 DD_PROTO 重复")
+                m.items[iid].proto = _string(args[1], "参数种类").split()
+                continue
             if name == "DD_POSITIONAL":
                 if len(args) != 2:
                     raise ManifestError("DD_POSITIONAL 要清单项和说明")
@@ -670,6 +686,19 @@ def lint(m, require_deps=True):
             problems.append(f"{at} {item.id}：DD_ATTEST 只用于 NONE 项（有依据的项不靠人工声明）")
         if item.attest is not None and len(item.attest.strip()) < 8:
             problems.append(f"{at} {item.id}：DD_ATTEST 要写明为什么可以人工声明")
+        # 原型项的参数种类（U1 第四轮修复 FG）：主清单的每个 Proto<函数> 都要有；COUNT 是 C++ 转发或传入的个数，不能少于固定参数
+        if item.proto is not None:
+            kinds = item.proto
+            fixed = kinds[:-1] if kinds and kinds[-1] == "..." else kinds
+            bad = [k for k in fixed if k not in PROTO_KINDS]
+            if bad:
+                problems.append(f"{at} {item.id}：DD_PROTO 里不认识的参数种类 {bad}（只能是 i、f，最后可以是 ...）")
+            if not item.id.startswith("Proto") or item.type != "COUNT":
+                problems.append(f"{at} {item.id}：DD_PROTO 只用于原型项（Proto<函数>，COUNT）")
+            elif len(fixed) > item.value:
+                problems.append(f"{at} {item.id}：DD_PROTO 有 {len(fixed)} 个固定参数，多于 C++ 转发或传入的 {item.value} 个")
+        elif require_deps and item.id.startswith("Proto") and item.type == "COUNT":
+            problems.append(f"{at} {item.id}：原型项要有 DD_PROTO（参数种类，给原型检查用）")
     for group in m.groups.values():
         at = f"{Path(m.layout_file).name}:{group.line}" if m.layout_file else str(group.line)
         for member in group.members:

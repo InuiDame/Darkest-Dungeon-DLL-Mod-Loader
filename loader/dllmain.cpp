@@ -15,6 +15,7 @@
 #include "../common/diag_text.h"
 #include "../common/dll_config.h"
 #include "../common/pe_exports.h"
+#include "seh_capture.h"
 
 #pragma comment(lib, "shlwapi.lib")
 
@@ -187,23 +188,37 @@ static std::wstring DescribeFaultAddress(const void* address) {
 }
 
 // noinline：SEH 的 __try 函数里不能出现需要展开的 C++ 对象，异常格式化必须留在函数外。
-__declspec(noinline) static void LogException(int level, const wchar_t* module, const wchar_t* what,
-    EXCEPTION_POINTERS* pointers) {
-    if (!pointers || !pointers->ExceptionRecord) {
+// 只用过滤表达式里复制下来的值（seh_capture.h）：处理块里异常记录所在的栈已经展开，再读原来的指针会读到被覆盖的内容
+// （审核 D 的 D3-S3：原来在这里读 GetExceptionInformation() 的指针，记出来的是「异常码 0x00000000，位置 (空地址)」）
+__declspec(noinline) static void LogCapturedException(int level, const wchar_t* module, const wchar_t* what,
+    const dd_loader::CapturedException& captured) {
+    if (!captured.valid) {
         LogLine(level, module, std::wstring(what) + L"：没有异常记录");
         return;
     }
-    const EXCEPTION_RECORD* record = pointers->ExceptionRecord;
     wchar_t text[512] = {};
     _snwprintf_s(text, 512, L"%s：异常码 0x%08X，位置 %s，线程 %lu",
-        what, record->ExceptionCode,
-        DescribeFaultAddress(reinterpret_cast<const void*>(record->ExceptionAddress)).c_str(),
-        GetCurrentThreadId());
-    LogLine(level, module, text);
+        what, captured.code, DescribeFaultAddress(captured.address).c_str(), captured.thread);
+    std::wstring line = text;
+    if (captured.code == EXCEPTION_ACCESS_VIOLATION && captured.infoCount == 2) {
+        wchar_t detail[96] = {};
+        _snwprintf_s(detail, 96, L"，%s地址 0x%llX", captured.info[0] == 0 ? L"读" : (captured.info[0] == 8 ? L"执行" : L"写"),
+            static_cast<unsigned long long>(captured.info[1]));
+        line += detail;
+    }
+    LogLine(level, module, line);
 }
 
-// filter 表达式里只保存指针，日志在 handler 块里写：避免把 C++ 对象带进 __try 函数。
-static EXCEPTION_POINTERS* g_lastException = nullptr;
+// 崩溃转储时异常还在分发（MiniDumpWriteDump 由游戏的未处理异常过滤器调用），指针有效，复制一份再按同样的格式写
+static void LogException(int level, const wchar_t* module, const wchar_t* what, EXCEPTION_POINTERS* pointers) {
+    dd_loader::CapturedException captured;
+    dd_loader::CaptureException(pointers, &captured);
+    LogCapturedException(level, module, what, captured);
+}
+
+// 诊断用 SEH 的过滤表达式把异常信息复制到这里，处理块只读这一份（dd_loader::CaptureException）。DllMain 和 CreateAppSystems 的
+// detour 都在启动阶段、各只进一次，不会并发
+static dd_loader::CapturedException g_lastException;
 
 // ===================== MiniDumpWriteDump 转发 =====================
 typedef BOOL(WINAPI* MiniDumpWriteDump_t)(

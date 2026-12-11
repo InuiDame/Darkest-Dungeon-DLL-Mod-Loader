@@ -97,3 +97,22 @@ rule("dd.native")
         cprint("${bright green}deployed${clear} %s -> %s", path.filename(target:targetfile()), dir)
     end)
 rule_end()
+
+-- 布局清单的内容哈希编进目标（U1 修复 FE 起 DDCore 用；U1 第四轮修复 FG 起 test_events、probe_layout 也用，审核 D 的 D2-N2：插件写的
+-- 核对记录带上自己编进去的清单哈希，和 DDCore 的不同时不写记录）。算法和 tools/ddupdate/records.py 的 manifest_sha256 相同：依次是
+-- "signatures.inc\0" + 内容 + "\0"、"layout.inc\0" + 内容 + "\0"，内容的换行统一成 LF。每次 xmake 加载工程时重算，清单变了宏跟着变、
+-- 目标重新编译
+rule("dd.manifest_hash")
+    on_load(function (target)
+        local game = path.join(os.projectdir(), "core", "src", "game")
+        local data = ""
+        for _, name in ipairs({ "signatures.inc", "layout.inc" }) do
+            local text = io.readfile(path.join(game, name), { encoding = "binary" }) or ""
+            text = text:gsub("\r\n", "\n")
+            data = data .. name .. "\0" .. text .. "\0"
+        end
+        local file = path.join(target:autogendir(), "manifest_hash_input.bin")
+        io.writefile(file, data, { encoding = "binary" })
+        target:add("defines", "DD_MANIFEST_SHA256=\"" .. hash.sha256(file):lower() .. "\"")
+    end)
+rule_end()

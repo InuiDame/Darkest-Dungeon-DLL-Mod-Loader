@@ -970,7 +970,8 @@ typedef struct DDCombatService {
        那个标识符为止，# 注释和空白都算在块里，所以值里的冒号（x:y）会开始一个新块；每块不能超过 1023 字节（达到 1024 时
        游戏进程会被 CRT 直接终止）；每块都必须是 effect: 块；.name 取块里最后一次出现的（# 注释里的、紧跟引号的都算），
        名字为空、超过 63 字节、和同一段文本里别的名字哈希相同都拒绝；.kill_enemy_types、.buff_ids、.summon_monsters、
-       .summon_ranks、.set_monster_class_ids 的列表项不能以块末尾的引号开头（游戏读这一项时进程会被终止）；
+       .summon_ranks、.set_monster_class_ids 的列表项不能以块末尾的引号开头（游戏读这一项时进程会被终止；DDCore 不按游戏读的
+       项数算，从键往后一直查到块尾）；
        0 字节、标识符和 .name 的值周围的非 ASCII 字符（结果依赖区域设置）也拒绝；每块的 .target 必须是游戏认的 21 种之一
        （performer、target、target_group、global……，缺少或认不出时游戏弹 assert「EffectTarget: Invalid type」）。名字的归属按游戏的哈希判断。
        只在存档里；effect map 每次读档重建，

@@ -57,7 +57,7 @@ CampaignUnload 退出存档（回主菜单、切换存档），Campaign 销毁�
 
 所有阶段回调都在主线程。阶段在 `UpdateStateInternal` 入口（`3DCE10`，每帧一次）判定，这个 hook 只在有新协议插件时安装。`CampaignLoad` 的判定是「状态机离开 `as_load_campaign` 且 `Campaign::Current` 非空」，依据见 `knowledge/dd1/runtime.md` 的「状态机」。
 
-主菜单左上角版本由游戏把 `str_build_number` 格式化进 0x100 字节栈缓冲；加载器在 `loader/version_ui.h` hook 格式化函数入口，用返回地址确认是 `FrontEndDisplay::PrePanelShowInternal` 的那一次调用，追加 `\n加载器版本：<version>`。版本号由 `loader/xmake.lua` 生成为「构建日期.当日构建次数」（`2026.12.5.1`），计数器在 `build/loader_build_counter.txt`（gitignore），构建成功后 +1。特征码在 Steam 和离线版各唯一命中；不命中或入口字节不符时不装 hook，游戏显示不受影响。
+主菜单左上角版本由游戏把 `str_build_number` 格式化进 0x100 字节栈缓冲（`FrontEndDisplay::PrePanelShowInternal`）；加载器在 `loader/version_ui.h` 只把这一处调用格式化函数的 call（Steam `416DBB`、离线 `4065F1`）的 rel32 换成跳板，格式化函数入口和它另外 200 多个调用点都不改，detour 在原函数返回后追加 `\n加载器版本：<version>`。跳板页（`loader/version_gate.h`）的 gate 是 `jmp 原函数`，原函数入口的栈对齐和游戏直接调用时一样，rel32 先核对范围再写。这一处依赖的游戏布局登记在清单里（`signatures.inc` 的 `BuildNumberCall`、`BuildNumberFormat`，`layout.inc` 的 `BuildNumberCallOffset`、`BuildNumberBufferSize`、`ProtoBuildNumberFormat` 和键的同一性依据，依赖表词 `loader.version_ui`），`dd_update.py verify`、基线、repair 照它们核对；加载器在 `DllMain` 里用 DDCore 同一份 `layout_check.cpp` 只解析这两条特征码、求值这些依据（`loader/version_check.h`），call 的目标不是格式化函数、引用的键不是 `str_build_number`、容量不对、特征码不唯一时都不装、写一条 WARN，游戏显示不受影响。版本号由 `loader/xmake.lua` 生成为「构建日期.当日构建次数」（`2026.12.5.1`），计数器在 `build/loader_build_counter.txt`（gitignore），构建成功后 +1。
 
 代理和 `DDCore` 之间只有 `DDCore_Boot`、`DDCore_AppSystemsCreated` 两个导出（`common/boot_abi.h`）。旧式加载线程跳过新协议 DLL（解析 PE 导出表判断，不运行 DllMain）和 `DDCore.dll` 本身。新协议插件的扫描由 `DDCore` 负责，目录顺序、`DDModLoader.cfg` 启用状态、`DD Mod Lib` 强制和同名去重的语义与旧式路径一致。配置解析和启用判定共用 `common/dll_config.h`：**不在 cfg 里的 DLL 一律不加载**，只有 GUI 勾选并保存（或从 GUI 启动游戏时自动保存）写了 `1|路径` 才加载；`DD Mod Lib` 的预制 DLL 强制加载，不读这份配置。GUI 从 GUI 启动前静默保存勾选状态，避免忘记点保存。
 
@@ -95,7 +95,8 @@ ABI 版本是 `major.minor`，主版本不同拒绝，插件的次版本高于 `
 - 格式为 `[年-月-日 时:分:秒.毫秒] [级别] [模块] 正文`，级别有 `INFO` / `WARN ` / `ERROR`。老调用点的 `[DDCore]`、`[版本]` 前缀由 `common/diag_text.h` 拆成模块标签，新增日志点显式传模块名。
 - 每次启动把旧文件改名为 `DDModLoader.prev.log` 再追加写，避免崩溃后重启丢掉现场；日志目录不可写时依次退回 `%LOCALAPPDATA%\DDModLoader` 和系统临时目录。
 - `LoadLibrary` 失败时给出错误码的系统描述、常见原因提示、PE 头检查（位数、损坏）和 `ERROR_MOD_NOT_FOUND` 时导入表里找不到的 DLL。这些诊断只读文件，不执行 DLL。
-- 早期 hook、版本 hook、加载 DDCore 的 SEH 捕获记录异常码、异常地址和所在模块 + 偏移；游戏触发 `MiniDumpWriteDump` 时也记一条，包含 dump 路径。所有 SEH 都只记录、不改变游戏原有的异常处理。
+- 早期 hook、版本 hook、加载 DDCore 的 SEH 在过滤表达式里把异常码、异常地址（访问违例时加读写地址）和线程复制出来（`loader/seh_capture.h`），处理块只用复制的值记录异常码、异常地址所在模块 + 偏移；异常记录在分发器的栈上，进处理块时已经展开，处理块里再读原来的指针会读到被覆盖的内容（审核 D 的 D3-S3）。游戏触发 `MiniDumpWriteDump` 时也记一条，包含 dump 路径。所有 SEH 都只记录、不改变游戏原有的异常处理。
+- `DD Mod Lib` 里没有 `DDCore.dll`（正式安装没有新协议插件时的常态）记一条 INFO，不是 ERROR。
 - DDCore 和插件经 `LogFile::Write` 写的 WARN/ERROR 同步进这份日志，带来源模块；单次运行最多汇聚 200 条，超出后指向 `DDCore.log` 和各插件自己的日志，避免刷爆。
 - 加载线程结束时输出成功/失败/未启用数量及失败清单，退出时输出早期 hook、版本 hook、DDCore 状态的总结。
 

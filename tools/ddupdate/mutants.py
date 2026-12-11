@@ -357,7 +357,7 @@ def build_evidence_misbind(ctx):
     ctx.note(f"EffectApplyInternal：{er.hit:X} 读 .swap 的位移 {old:#x} → {0x3E0 + EFFECT_DELTA:#x}")
     for iid, item in ctx.manifest.items.items():
         if iid.startswith("Effect") and item.type == "OFFSET" and EFFECT_INSERT <= item.value < EFFECT_END \
-                and not iid.startswith(("EffectList", "EffectApplyResult")):
+                and not iid.startswith("EffectApplyResult"):
             ctx.truth["layout"][iid] = item.value + EFFECT_DELTA
 
 
@@ -657,7 +657,10 @@ def build_result_tail_flag(ctx):
 # U1 修复 FB：repair 的预期里多了同组升级（S4）的项（组的定义在 layout.inc 末尾的 DD_GROUP）
 
 ACTOR_SLOT_PROTOS = ("ProtoActorDamage", "ProtoActorHeal", "ProtoActorStress", "ProtoActorPredicate", "ProtoAddBuff", "ProtoRemoveBuffs")
-INSTANCE_NONE = ("InstStat", "InstScalarSize", "InstFlagSize", "GameTextCap")
+# U1 第四轮修复续 FI 把 InstScalarSize、InstFlagSize、GameTextCap 改成了 RUNTIME（相邻字段的距离、movups 串的长度），Instance 组的
+# NONE 项只剩 InstStat；这三项在 Instance 的布局变了时按自己的依据判（INST_DERIVED）
+INSTANCE_NONE = ("InstStat",)
+INST_DERIVED = ("InstScalarSize", "InstFlagSize", "GameTextCap")
 # inst44 / inst_remove44 里挪动了的 Instance 字段，和其中只有「一串 int 复制」这一条依据的四项
 INST_MOVED = ("InstSubHash", "InstAmount", "InstDuration", "InstDurationType", "InstSource", "InstSourceData", "InstRule",
               "InstFalseRule", "InstId", "InstIdHash", "InstTarget", "InstRemoveInactive", "InstRemoveBattle", "InstRuleFloat",
@@ -668,6 +671,29 @@ INST_POSITIONAL = ("InstSubType", "InstSubHash", "InstAmount", "InstSource", "In
                    "InstTarget", "InstRemoveInactive", "InstRemoveBattle", "InstRuleString")
 # U1 修复 FC：verify 的组级结论（审核 B 的阻断 2），值是不成立的成员；这些组里其余成员都是 group 类失效（selftest 按组展开）
 ACTOR_SLOT_GROUP = ("VtSlotStress", "VtSlotDamage", "VtSlotHeal", "VtSlotDeathsDoor", "VtSlotDead", "SlotAddBuff", "SlotRemoveBuffs")
+
+
+# ---- 加载器的主菜单版本号（U1 第四轮修复 FG，审核 D 的 D3-S1：路线 3 的两个变异样本 v_frame、v_string）----
+
+def build_v_frame(ctx):
+    """PrePanelShowInternal 的栈帧重排：格式化的缓冲从 rbp+1C0h 挪到 rbp+1C8h（lea rdx,[rbp+1C0h] 的位移改 1C8h）。"""
+    hit = ctx.sigs["BuildNumberCall"].hit
+    if ctx.pe.read(hit + 32, 7) != bytes.fromhex("48 8D 95 C0 01 00 00"):
+        raise pepatch.PatchError("BuildNumberCall 命中位置 +32 不是 lea rdx,[rbp+1C0h]")
+    ctx.pe.write(hit + 35, struct.pack("<I", 0x1C8))
+    ctx.note(f"{hit + 32:X} lea rdx,[rbp+1C0h] → [rbp+1C8h]（缓冲在栈帧里挪了 8 字节）")
+
+
+def build_v_string(ctx):
+    """这一行换了本地化键：第一条 lea rdx 改指 .rdata 里另一个以 0 结尾的 str_ 字符串（审核 D 用的是 str_start_screen_scroll）。"""
+    hit = ctx.sigs["BuildNumberCall"].hit
+    old = ctx.sigs["BuildNumberCall"].resolved
+    targets = _find_strings(ctx.image, "str_start_screen_scroll")
+    if len(targets) != 1:
+        raise pepatch.PatchError(f"str_start_screen_scroll 有 {len(targets)} 处")
+    ctx.pe.write(hit + 3, struct.pack("<i", targets[0] - (hit + 7)))
+    ctx.moved("BuildNumberCall", hit, targets[0])
+    ctx.note(f"{hit:X} lea rdx 的目标 {old:X}（str_build_number）→ {targets[0]:X}（str_start_screen_scroll）")
 
 SAMPLES = [
     Sample(
@@ -684,10 +710,12 @@ SAMPLES = [
         "QueryListenerAdd 挪到新地址，同时编译器换了指令调度（mov rbx,rcx 排到 mov [rsp+28h],rdx 后面），原特征码不再命中",
         "同上，只挪一个函数",
         build_relocate_sched,
-        verify={"exit": 2, "failures": {("QueryListenerAdd", "optional"), ("ListenerEntryListener", "required"),
-                                         ("ListenerEntryActive", "required"), ("QueryListenerEntrySize", "optional")},
-                # U1 修复 FC：QueryListenerAdd 失效，Query 的 listener 依据 blocked，listener 组整组不成立（运行时同样整组停用）
-                "groups": {"Listener": ["ListenerEntryListener", "ListenerEntryActive", "QueryListenerEntrySize"],
+        verify={"exit": 1, "failures": {("QueryListenerAdd", "optional"), ("QueryListenerEntrySize", "optional"),
+                                         ("QueryListenerEntryListener", "optional"), ("QueryListenerEntryActive", "optional")},
+                # U1 修复 FC：QueryListenerAdd 失效，Query 的 listener 依据 blocked，组整组不成立（运行时同样整组停用）。
+                # U1 第四轮修复 FH（审核 D 的 D1-S1）：FE 按审核 C 的应修 1 把 Listener 组拆开以后，不成立的是 Query 表项的组
+                # QueryListenerEntry（只停 events.query，退出码 1），Event 表项的必需项不再被拖下
+                "groups": {"QueryListenerEntry": ["QueryListenerEntrySize", "QueryListenerEntryListener", "QueryListenerEntryActive"],
                            "FnQueryListenerAdd": ["QueryListenerAdd"]}},
         # U1 修复 FB（S4）：QueryListenerAdd 被重新定位，同组（FnQueryListenerAdd）的原型项要人工看
         repair={"exit": 1, "status": {"QueryListenerAdd": "repaired", "ProtoQueryListenerAdd": "manual"}}),
@@ -809,12 +837,14 @@ SAMPLES = [
         # 是 U1 修复 FA 收紧的依据带着界标（+0xB0 的 dword 复制），新字段的复制（mov rax,[rdx+0B0h]）插在那里、rule_float 的复制
         # 挪到 +0xB8，界标对不上，依据判不成立。这是假阳性（值没变却判失效），方向是安全的（停用、不会读错），是收紧的代价
         # （ADR 0036「局限」）；原来判 OK 是对的，不是漏报
+        # U1 第四轮修复续 FJ（FI 的第 6.2 节）：GameTextCap 改成 RUNTIME 以后，它的第二条依据（rule_string 那串 movups 后移了 8）
+        # 不成立，从 group 变成 optional；真值 0x40 没变，是收紧的代价（方向安全）
         verify={"exit": 1, "failures": {(name, "optional") for name in (
             "BuffGroupAdd", "BuffBurnDecay", "BuffRemoveByGuid", "BuffEntrySize", "BuffEntryInstance", "BuffInstanceSize",
             "InstDuration", "InstRuleFloat", "InstRuleString", "InstRuleHash", "InstAdditional", "InstClearOnRule",
-            "InstRemoveInactive", "InstRemoveBattle")},
+            "InstRemoveInactive", "InstRemoveBattle", "GameTextCap")},
                 "groups": {"BuffInstance": ["InstDuration", "InstRemoveInactive", "InstRemoveBattle", "InstRuleFloat", "InstRuleString",
-                                            "InstRuleHash", "InstAdditional", "InstClearOnRule", "BuffInstanceSize"],
+                                            "InstRuleHash", "InstAdditional", "InstClearOnRule", "BuffInstanceSize", "GameTextCap"],
                            "BuffGroupEntry": ["BuffEntryInstance", "BuffEntrySize"]}},
         # InstRemoveInactive、InstRemoveBattle 按指令对齐找回原来的复制（新字段的复制是 64 位的，和相邻的 8/32 位复制形状不同，
         # 对齐没有歧义），值不变、模式重新生成（保住原来的范围，新界标是新字段的复制）。U1 修复 FB（S4）：Instance 组、GroupEntry
@@ -834,8 +864,9 @@ SAMPLES = [
         "只改了清单依据涉及的函数，游戏里其他访问 Instance 的代码没有类型信息、认不全",
         build_inst44,
         # 收紧后的依据：0x44 之后被挪动的字段全部判不成立（运行时也能发现）；BuffEntryInstance 的依据 rel 是 InstDuration，跟着不成立
-        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED},
-                "groups": {"BuffInstance": [n for n in INST_MOVED], "BuffGroupEntry": ["BuffEntryInstance"]}},
+        # U1 第四轮修复续 FJ：INST_DERIVED 三项的依据跟着后移，不成立（optional，FI 的第 6.2 节），repair 判 ok（真值 4、1、0x40 没变）
+        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED + INST_DERIVED},
+                "groups": {"BuffInstance": [n for n in INST_MOVED + INST_DERIVED], "BuffGroupEntry": ["BuffEntryInstance"]}},
         # 修对的：BuffRuleActive、构造函数、BuffDurationUpkeep 里只是位移变了的（位置核对对上）、和一串 int 复制隔着别的形状的
         # 复制（对齐没有歧义）；只靠一串 int 复制的四项（InstSubHash、InstAmount、InstSource、InstSourceData）放宽的模式唯一命中
         # 但对齐有歧义（插入的一对和相邻的同形状），按 B1 报需要人工（这次放宽的模式恰好命中了对的字段，但在要读的字段之后
@@ -851,8 +882,9 @@ SAMPLES = [
         "在新版本里没有对应的字段，任何值都是错的",
         "同 inst44；BuffGroupAdd 栈上副本的访问没改（审核的原脚本也没改）",
         build_inst_remove44,
-        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED},
-                "groups": {"BuffInstance": [n for n in INST_MOVED], "BuffGroupEntry": ["BuffEntryInstance"]}},
+        # U1 第四轮修复续 FJ：INST_DERIVED 三项的依据跟着后移，不成立（optional，FI 的第 6.2 节），repair 判 ok（真值 4、1、0x40 没变）
+        verify={"exit": 1, "failures": {(name, "optional") for name in ("BuffEntryInstance",) + INST_MOVED + INST_DERIVED},
+                "groups": {"BuffInstance": [n for n in INST_MOVED + INST_DERIVED], "BuffGroupEntry": ["BuffEntryInstance"]}},
         # InstSubHash 的复制被删掉了：放宽的模式不命中、对齐里这条指令不在匹配块里，报需要人工（真值是「不存在」，给出任何值都
         # 算错）；其余同 inst44
         repair={"exit": 1, "status": {**{name: "repaired" for name in INST_MOVED if name not in INST_RUN_ONLY},
@@ -913,8 +945,10 @@ SAMPLES = [
         # 0x48，预演 verify 报它和没动的 InstAmount（0x48）重叠，两项都改成需要人工；InstDurationType 的离线检查、
         # BuffEntryInstance（rel 是 InstDuration）在预演里仍不过，需要人工；Instance 组其余位置型项和 NONE 项、GroupEntry 组的
         # NONE 项按同组升级需要人工
+        # U1 第四轮修复续 FJ：InstScalarSize 改成 RUNTIME 以后依据是构造函数里 duration→duration_type 的距离，构造函数的写法变了，
+        # 需要人工（FI 的第 6.2 节）；InstFlagSize、GameTextCap 判 ok
         repair={"exit": 1, "status": {name: "manual" for name in (
-            "InstDuration", "InstDurationType", "BuffEntryInstance", "BuffEntryGuid", "BuffGuidSize") + INSTANCE_NONE
+            "InstDuration", "InstDurationType", "BuffEntryInstance", "BuffEntryGuid", "BuffGuidSize", "InstScalarSize") + INSTANCE_NONE
             + INST_POSITIONAL},
                 "reasons": {"InstDuration": "字段重叠", "InstAmount": "只有位置型的运行时依据"}}),
     Sample(
@@ -925,8 +959,10 @@ SAMPLES = [
         build_result_ptr8,
         # 两条依据都带着清零之后的界标（mov dword ptr [rbp+..],1），清零多一条时不成立（运行时也能发现，effect_apply 停用）；
         # 两项同组，整组不成立
-        verify={"exit": 1, "failures": {("EffectApplyResultGuids", "optional"), ("EffectApplyResultSize", "optional")},
-                "groups": {"EffectApplyResult": ["EffectApplyResultGuids", "EffectApplyResultSize"]}},
+        # U1 第四轮修复 FH（审核 D 的 D1-S1）：FE 把 EffectApplyResultSize 退回 NONE（审核 C 的阻断 2），它不再有运行时依据，只是
+        # 跟着组失效（group）；不成立的成员只有 EffectApplyResultGuids
+        verify={"exit": 1, "failures": {("EffectApplyResultGuids", "optional")},
+                "groups": {"EffectApplyResult": ["EffectApplyResultGuids"]}},
         # 审核 B 的阻断 3 要的结论：不能判通过、不能修成 0x8。放宽的模式在清零那一串里对不齐（插入的一条和相邻的同形状），
         # 两项需要人工
         repair={"exit": 1, "status": {"EffectApplyResultGuids": "manual", "EffectApplyResultSize": "manual"}}),
@@ -942,6 +978,28 @@ SAMPLES = [
         verify={"exit": 0, "failures": set()},
         repair={"exit": 0, "status": {}},
         confirm=("EffectApplyResultSize",)),
+    Sample(
+        "v_frame", "加载器的布局",
+        "审核 D 路线 3 的 v_frame：PrePanelShowInternal 的栈帧重排，把构建号格式化进的缓冲从 rbp+1C0h 挪到 rbp+1C8h。加载器的版本号"
+        "特征码（BuildNumberCall，LOADER）不再命中，加载器不装版本号 hook（单元测试的「加载器」一节核对运行时拒绝）",
+        "只改了一条 lea 的位移，栈帧里别的东西没动",
+        build_v_frame,
+        # 可选项失效（依赖表只有 loader.version_ui）：特征码不命中，两项的依据挂在它上面没法求值
+        verify={"exit": 1, "failures": {("BuildNumberCall", "optional"), ("BuildNumberCallOffset", "optional"),
+                                         ("BuildNumberBufferSize", "optional")}},
+        # U1 第四轮修复 FH：BuildNumberCall 的同一性依据在 .rdata 上，原来在任何未知 exe 上都是「依据位置无法确认」，repair 只能报
+        # 需要人工；position.py 把「起点是特征码解析到的数据」算对上以后，repair 按调用序列重新生成特征码（命中、解析结果和真值
+        # 相同，check_sample 的不变式核对），两项的值没变
+        repair={"exit": 0, "status": {"BuildNumberCall": "repaired"}}),
+    Sample(
+        "v_string", "加载器的布局",
+        "审核 D 路线 3 的 v_string：这一行换了本地化键，第一条 lea rdx 改指 str_start_screen_scroll。特征码照样唯一命中，"
+        "同一性依据（键是 str_build_number）不成立，加载器不装（单元测试核对运行时拒绝）",
+        "只改了一条 lea 的位移，没有真的换文本",
+        build_v_string,
+        # 特征码唯一命中、同一性依据（键是 str_build_number）不成立：误绑定；容量项的依据位置跟着对不上
+        verify={"exit": 2, "failures": {("BuildNumberCall", "misbind"), ("BuildNumberBufferSize", "unconfirmed")}},
+        repair={"exit": 1, "status": {"BuildNumberCall": "manual", "BuildNumberCallOffset": "manual", "BuildNumberBufferSize": "manual"}}),
 ]
 
 

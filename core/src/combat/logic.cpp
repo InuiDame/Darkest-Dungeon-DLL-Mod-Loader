@@ -656,6 +656,8 @@ void RuleStatsAccum::EndFrame()
 //   （没有就到块尾），否则读到空白，最多 cap-1 字节；
 // - 4F02D0 读 .kill_enemy_types、.summon_monsters、.summon_ranks（各 4 个）和 .buff_ids、.set_monster_class_ids（各 8 个）
 //   的列表时，某一项以块的最后一个字符（一个引号）开头会算出 0 的缓冲大小交给 strncpy_s，同样终止进程。
+//   U1 第四轮修复续 FI：这里不再用游戏读的项数（原来的 EffectList* 清单项，更新后确认不了）：从键往后按同样的分项规则一直走到块尾，
+//   游戏读的前 N 项是这一串的前缀，游戏会崩的文本这里一定拒绝；多走的项只会多拒绝（项数怎么变都不会漏）。
 // isspace、isalnum 按游戏没有调 setlocale 的 "C" 区域设置；字节 >= 0x80 落在这两个判断上的位置结果依赖区域设置，一律拒绝。
 
 namespace {
@@ -717,8 +719,10 @@ bool GameField(std::string_view block, std::string_view key, std::string* value,
     return true;
 }
 
-// 4F02D0 的列表读取：从键的最后一次出现开始读 count 项，某一项以块的最后一个字符（引号）开头时游戏会崩
-bool ListCrashes(std::string_view block, std::string_view key, int count, bool* locale)
+// 4F02D0 的列表读取：从键的最后一次出现开始逐项读，某一项以块的最后一个字符（引号）开头时游戏会崩。游戏只读前 4 或 8 项（项数在
+// knowledge/dd1/combat.md 的「Effect」，.kill_enemy_types 是展开的 4 次复制，没有可读的上限），这里不依赖项数，一直走到块尾
+// （U1 第四轮修复续 FI）：每一轮至少前进一个字节，块不超过 kEffectBlockMax 字节
+bool ListCrashes(std::string_view block, std::string_view key, bool* locale)
 {
     const std::size_t last = block.rfind(key);
     *locale = false;
@@ -726,9 +730,12 @@ bool ListCrashes(std::string_view block, std::string_view key, int count, bool* 
         return false;  // 只有块的最后一个字符是引号时才可能出事
     }
     std::size_t pos = last + key.size();
-    for (int n = 0; n < count; ++n) {
+    while (pos < block.size()) {
         while (CSpace(At(block, pos))) {
             ++pos;
+        }
+        if (pos >= block.size()) {
+            break;
         }
         // 列表项的边界靠 isspace 判断：判断落在非 ASCII 字节上时结果依赖区域设置
         if (High(At(block, pos))) {
@@ -891,13 +898,11 @@ bool ParseEffectText(std::string_view text, std::vector<EffectBlock>* blocks, st
                 }
                 return false;
             }
-            using namespace game::layout;
-            static constexpr std::pair<std::string_view, int> kLists[] = {
-                { ".kill_enemy_types", static_cast<int>(kEffectListKillEnemyTypes) }, { ".buff_ids", static_cast<int>(kEffectListBuffIds) },
-                { ".summon_monsters", static_cast<int>(kEffectListSummonMonsters) }, { ".summon_ranks", static_cast<int>(kEffectListSummonRanks) },
-                { ".set_monster_class_ids", static_cast<int>(kEffectListSetMonsterClassIds) } };
-            for (const auto& [key, count] : kLists) {
-                if (ListCrashes(body, key, count, &locale)) {
+            // 游戏按列表读的键（项数不用，见 ListCrashes）
+            static constexpr std::string_view kLists[] = { ".kill_enemy_types", ".buff_ids", ".summon_monsters", ".summon_ranks",
+                ".set_monster_class_ids" };
+            for (const auto& key : kLists) {
+                if (ListCrashes(body, key, &locale)) {
                     if (why) {
                         *why = label + "：" + std::string(key) + " 的某一项以块末尾的引号开头（游戏读这一项时进程会被 CRT 终止），补上右引号";
                     }

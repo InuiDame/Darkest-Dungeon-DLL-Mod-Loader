@@ -8,121 +8,113 @@
 // 坏 buffer 直接崩在 ucrtbase!strnlen（加载存档时读 MOD 字符串必现）。
 // 现在改为替换那一条 call 的 rel32：只有这一处进 detour，其余 200+ 调用点毫不受影响。
 //
-// 特征码在 Steam 和离线版各唯一命中一次；命中不唯一或 call 字节不符时什么都不装，游戏照常运行。
+// U1 第四轮修复 FG（审核 D 的 D3-S1）：这一处依赖的游戏布局全部登记在清单里，和 DDCore、tools/dd_update.py 同一份：
+//   signatures.inc  BuildNumberCall（调用序列，LOADER，解析结果是第一条 lea 引用的本地化键）、BuildNumberFormat（格式化函数的入口）
+//   layout.inc      BuildNumberCall 的同一性依据（键是 "str_build_number"）、BuildNumberCallOffset（要改的 call 在序列里的偏移，
+//                   依据核对它是 E8、目标是格式化函数）、BuildNumberBufferSize（容量）、ProtoBuildNumberFormat（detour 的原型）
+// 安装前用 DDCore 的 layout_check.cpp（同一份源码）只解析这两条特征码、求值这些依据，全部成立才装；任何一条不成立（特征码不唯一、
+// 键换了、call 的目标不是格式化函数……）都什么都不改、写一条 WARN，游戏照常运行，只是不显示加载器版本号。
+// verify、基线、repair 也照这些条目核对（依赖表 loader.version_ui）。
+//
+// 跳板页和 gate 的字节布局在 version_gate.h（审核 D 的 D3-S2：gate 直接 jmp 进原函数，栈对齐和直接调用时一样；D3-N1：rel32 先核对
+// 范围再写）。
 
 #include "../common/pattern.h"
+#include "layout_check.h"
+#include "layout.h"
 #include "loader_version.h"
 #include "near_alloc.h"
+#include "version_check.h"
+#include "version_gate.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 extern "C" char* __fastcall DDVersion_FormatDetour(void* localized, char* buffer, int size, int value);
 
 namespace dd_version {
 
-// 两条 lea + 两次 call 的骨架在两个已知版本里完全一致，只有 rip 位移和 call 相对位移不同。
-inline constexpr const char kPattern[] =
-    "48 8D 15 ?? ?? ?? ?? 48 8D 8D 30 01 00 00 E8 ?? ?? ?? ?? "
-    "44 8B 0D ?? ?? ?? ?? 41 B8 00 01 00 00 48 8D 95 C0 01 00 00 "
-    "48 8D 8D 30 01 00 00 E8 ?? ?? ?? ??";
-inline constexpr std::size_t kCallOffset = 46;  // 第二条 E8 在特征码里的偏移（要 hook 的那条 call）
-
-// 目标函数入口字节（只用于确认命中的是被验证过的格式化函数）
-inline constexpr std::uint8_t kEntry[] = {
-    0x44, 0x89, 0x44, 0x24, 0x18,
-    0x4C, 0x89, 0x4C, 0x24, 0x20,
-    0x48, 0x83, 0xEC, 0x38,
-};
+namespace chk = ddc::game::check;
 
 using FormatFn = char*(__fastcall*)(void*, char*, int, int);
+// detour 按 4 个整数寄存器转发（layout.inc 的 ProtoBuildNumberFormat；DD_PROTO 写的是游戏函数的变参原型）
+static_assert(ddc::game::layout::kArgs<FormatFn> == ddc::game::layout::kProtoBuildNumberFormat,
+    "版本号 detour 的参数个数和 layout.inc 的 ProtoBuildNumberFormat 不一致");
+static_assert(ddc::game::layout::kArgs<decltype(&DDVersion_FormatDetour)> == ddc::game::layout::kProtoBuildNumberFormat,
+    "版本号 detour 的参数个数和 layout.inc 的 ProtoBuildNumberFormat 不一致");
 
 static FormatFn g_gate = nullptr;
 static bool g_installed = false;
 
+static std::wstring Wide(const std::string& text) {
+    if (text.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring out(static_cast<std::size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &out[0], n);
+    return out;
+}
+
+// 按清单核对（version_check.h），成立时给出要改的 call 和格式化函数的地址。不成立时 why 写明原因
+static bool Locate(const std::uint8_t* base, std::uint8_t** callSite, std::uint8_t** target, std::wstring* why) {
+    chk::ImageView view;
+    std::string error;
+    if (!chk::DescribeImage(base, reinterpret_cast<std::uintptr_t>(base), &view, &error)) {
+        *why = L"无法解析 Darkest.exe 的 PE 头：" + Wide(error);
+        return false;
+    }
+    dd_loader::VersionSite site;
+    if (!dd_loader::LocateBuildNumberCall(view, &site, &error)) {
+        *why = Wide(error);
+        return false;
+    }
+    *callSite = const_cast<std::uint8_t*>(base + site.callRva);
+    *target = const_cast<std::uint8_t*>(base + site.targetRva);
+    return true;
+}
+
 static bool Install() {
-    HMODULE exe = GetModuleHandleW(nullptr);
-    const std::uint8_t* text = nullptr;
-    std::size_t textSize = 0;
-    if (!dd::common::ModuleTextSection(exe, &text, &textSize)) {
-        LogWarn(L"版本", L"无法定位 Darkest.exe 的 .text 节，跳过加载器版本号");
+    const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+    std::uint8_t* callSite = nullptr;
+    std::uint8_t* target = nullptr;
+    std::wstring why;
+    if (!Locate(base, &callSite, &target, &why)) {
+        LogWarn(L"版本", L"清单核对不成立，不显示加载器版本号：" + why);
         return false;
     }
 
-    std::vector<int> pattern;
-    if (!dd::common::ParsePattern(kPattern, pattern)) {
-        LogWarn(L"版本", L"特征码格式错误");
-        return false;
-    }
-    const std::uint8_t* hit = nullptr;
-    const std::size_t hits = dd::common::ScanPattern(text, textSize, pattern, &hit);
-    if (hits != 1) {
-        LogWarn(L"版本", L"特征码未唯一命中（命中 " + std::to_wstring(hits) + L" 次），跳过加载器版本号");
-        return false;
-    }
-
-    // 要改的是那一条 E8 call（callSite），不是函数入口。
-    auto* callSite = const_cast<std::uint8_t*>(hit + kCallOffset);
-    if (callSite[0] != 0xE8) {
-        LogWarn(L"版本", L"目标位置不是 E8 call，跳过加载器版本号");
-        return false;
-    }
-    std::int32_t callRel = 0;
-    std::memcpy(&callRel, callSite + 1, sizeof(callRel));
-    auto* target = const_cast<std::uint8_t*>(callSite + 5 + callRel);
-
-    bool entryOk = true;
-    for (std::size_t i = 0; i < sizeof(kEntry); ++i) {
-        if (target[i] != kEntry[i]) { entryOk = false; break; }
-    }
-    if (!entryOk) {
-        LogWarn(L"版本", L"格式化函数入口字节不符，跳过加载器版本号");
-        return false;
-    }
-
-    auto* page = dd_loader::AllocNear(reinterpret_cast<std::uintptr_t>(target), 0x1000);
+    // 跳板页放在 callSite 附近（被改的是 callSite 的 rel32；审核 D 的 D3-N1）。gate 要 jmp 到 target，两处都核对 rel32 的范围
+    auto* page = dd_loader::AllocNear(reinterpret_cast<std::uintptr_t>(callSite), 0x1000);
     if (!page) {
         LogWarn(L"版本", L"无法在 Darkest.exe 附近分配跳板页");
         return false;
     }
-
-    // page+0x00：FF 25 间接跳到 C++ detour。callSite 的 E8 改跳这里。
-    // 用间接跳是因为 detour 在 dbghelp.dll 里，和 callSite 的距离可能超出 rel32 范围。
-    page[0] = 0xFF;
-    page[1] = 0x25;
-    std::memset(page + 2, 0, 4);
+    std::int32_t newRel = 0;
     void* detour = reinterpret_cast<void*>(&DDVersion_FormatDetour);
-    std::memcpy(page + 6, &detour, sizeof(detour));
-
-    // page+0x20：gate = E8 call 原函数 + ret。
-    // detour 通过普通 call 调 gate，gate 调原函数后 ret 回 detour；原函数自己的 prologue/epilogue
-    // 完整执行（这次没有偷字节），栈 cookie 与栈平衡全部保持原样。
-    auto* gate = page + 0x20;
-    gate[0] = 0xE8;
-    const auto gateRel = static_cast<std::int32_t>(
-        reinterpret_cast<std::intptr_t>(target) - reinterpret_cast<std::intptr_t>(gate + 5));
-    std::memcpy(gate + 1, &gateRel, 4);
-    gate[5] = 0xC3;
-    FlushInstructionCache(GetCurrentProcess(), page, 0x40);
+    if (!dd_loader::Rel32(callSite + 5, page, &newRel) || !dd_loader::WriteVersionPage(page, detour, target)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        LogWarn(L"版本", L"跳板页离 call 或格式化函数超出 rel32 范围，不显示加载器版本号");
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, dd_loader::kVersionPageBytes);
+    g_gate = reinterpret_cast<FormatFn>(dd_loader::VersionGate(page));
 
     // 只改 callSite 的 rel32：E8 rel32 -> page。
     DWORD old = 0;
     if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        g_gate = nullptr;
+        VirtualFree(page, 0, MEM_RELEASE);
         LogWarn(L"版本", L"VirtualProtect 失败（" + FormatWinError(GetLastError()) + L"），不安装加载器版本号");
         return false;
     }
-    const auto newRel = static_cast<std::int32_t>(
-        reinterpret_cast<std::intptr_t>(page) - reinterpret_cast<std::intptr_t>(callSite + 5));
-    callSite[0] = 0xE8;
     std::memcpy(callSite + 1, &newRel, 4);
     DWORD restored = 0;
     VirtualProtect(callSite, 5, old, &restored);
     FlushInstructionCache(GetCurrentProcess(), callSite, 5);
 
-    g_gate = reinterpret_cast<FormatFn>(gate);
     g_installed = true;
     return true;
 }
@@ -130,8 +122,8 @@ static bool Install() {
 static bool InstallGuarded() {
     __try {
         return Install();
-    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
-        LogException(DD_ERROR, L"版本", L"安装版本号 hook", g_lastException);
+    } __except (dd_loader::CaptureException(GetExceptionInformation(), &g_lastException)) {
+        LogCapturedException(DD_ERROR, L"版本", L"安装版本号 hook", g_lastException);
         return false;
     }
 }
@@ -139,11 +131,12 @@ static bool InstallGuarded() {
 }  // namespace dd_version
 
 // 只有主菜单那一处 call 会进这里。rcx=LocalizedString*，rdx=输出缓冲，r8d=容量，r9d=游戏构建号。
+// gate 直接 jmp 进原函数：原函数看到的调用帧就是这次 call（返回地址、home 区），和游戏直接调用时一样。
 extern "C" char* __fastcall DDVersion_FormatDetour(void* localized, char* buffer, int size, int value) {
     char* result = dd_version::g_gate ? dd_version::g_gate(localized, buffer, size, value) : nullptr;
     if (!buffer || size <= 0) return result;
 
-    // 这一处调用点固定传 0x100 字节栈缓冲；原函数已写入以 '\0' 结尾的版本号。
+    // 这一处调用点固定传 0x100 字节栈缓冲（BuildNumberBufferSize）；原函数已写入以 '\0' 结尾的版本号。
     std::size_t len = 0;
     while (len < static_cast<std::size_t>(size) && buffer[len] != '\0') ++len;
     static const char kSuffix[] = "\n加载器版本：" DD_LOADER_VERSION;

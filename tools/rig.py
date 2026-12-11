@@ -6,15 +6,32 @@
   create              新建测试目录，并记录真实安装的基线
   refresh             补上新增的 Mod 和数据目录，重写 start.bat
   deploy <方案>       部署构建产物，方案见 PROFILES；换方案时先删掉上一个方案部署的文件和 Lua Mod 目录，
-                      方案外的 DDModLoader\\cfg\\DDLua.cfg 改名备份
+                      方案外的 DDModLoader\\cfg\\DDLua.cfg、DDModLoader.cfg 改名备份。
+                      另写一份受管的 DDModLoader\\cfg\\DDModLoader.cfg（U1 修复 FG，审核 D3-B1）：加载器和 DDCore 对不在
+                      mods\\DD Mod Lib 里的 DLL 默认不加载，只认这份 cfg 里的 1|<完整路径>。方案部署在 DD Mod Lib 之外的插件写 1，
+                      测试目录扫描范围里其余的 DLL（mods\\DDShield\\DDShield.dll、hero_level_cap、BeaconDLL 等）写 0，
+                      哪些第三方 DLL 在跑由方案决定，不靠缺省。扫描范围和路径写法照加载器：mods 下递归（联接也进入）、
+                      创意工坊 ..\\..\\workshop\\content\\262060、extra_mods.cfg 列的目录
+  check-cfg [方案...] 离线检查：按测试目录现在的文件模拟部署各方案（不写任何文件），列出生成的 DDModLoader.cfg 让哪些 DLL 加载，
+                      方案的插件没加载、方案外的 DLL 没被显式禁用时退出码为 1
   run [--seconds N] [--candidate] [--assume-unknown] [--no-kill]
                       启动游戏，N 秒后强杀；默认带 -skipfeflowintro 跳过开场动画，--intro 不跳过。
                       强杀可能碰上写存档，进存档的长流程用 --no-kill（等游戏自己退出），或者用测试目录的 start.bat。
+                      启动前先备份存档（同 backup-saves），备份失败就不启动（审核 D2 应修 2：测试目录和真实安装共用 Steam 存档）。
                       --candidate（U1 修复 FE，ADR 0036「候选版本」）：设环境变量 DD_LAYOUT_CANDIDATE=<测试目录里 Darkest.exe
                       的 SHA1>，DDCore 在构建里有这个 SHA1 的 DD_CANDIDATE_BUILD 时按候选版本运行（布局核对按已知版本处理、写结构化
                       核对记录）。--assume-unknown：设 DD_LAYOUT_ASSUME_UNKNOWN=1（已知版本按未知版本处理；和 --candidate 一起用时
-                      在已知版本上模拟候选运行）。两个开关都不给时，从外面继承来的这两个环境变量照旧传下去，并打印一行提醒。
-                      启动前在 DDModLoader\\log 写 .rig-run.json（启动时间、exe 的 SHA1、开关），save-log 按它把旧文件分开
+                      在已知版本上模拟候选运行）。不给 --candidate 时从游戏进程的环境里去掉继承来的 DD_LAYOUT_CANDIDATE（审核 D2
+                      备注 3），不给 --assume-unknown 时继承来的 DD_LAYOUT_ASSUME_UNKNOWN 照旧传下去，都打印一行说明。
+                      启动前在 DDModLoader\\log 写 .rig-run.json（启动时间、exe 的 SHA1、开关、存档备份位置），save-log 按它把旧文件分开
+  backup-saves        游戏没运行时备份存档到 build/rig_backup/<时间>/，写 manifest.json（来源→备份、文件数、总字节）：
+                      Steam 的 <Steam>\\userdata\\<账号>\\262060（整个目录，含 remote 和 remotecache.vdf，每个有这个目录的账号一份）、
+                      文档目录的 Darkest（离线版和 -skipfeflow 的存档位，以及 local_user 设备的 options、analytics）、
+                      测试目录的 DDModLoader\\save（DDCore 的存档旁路）。只读来源
+  restore-saves <备份目录>
+                      列出将覆盖的位置，在终端里输入 yes 后，把现有目录改名为 <目录>.before-restore-<时间> 留底，再从备份复制回去。
+                      标准输入不是终端、游戏在运行时拒绝。只接受 manifest 里记的、形状合法的存档位置
+                      （测试用：环境变量 DD_RIG_SAVE_TEST_ROOT=<目录> 把三类来源和备份目录都换到这个目录下，见 save_locations）
   save-log <名字>     游戏退出后把测试目录的 DDModLoader\\log 复制到 build/rig_logs/<名字>（保留修改时间，
                       附上当时的方案和部署时间）；目标已存在时拒绝，不覆盖、不套层。有 .rig-run.json 时，修改时间早于那次
                       启动的文件放进副本的 stale_not_this_run/（审核 C 备注 5：日志目录里有别的运行留下的旧文件）
@@ -28,9 +45,14 @@
                       头里已经是 rig_tamper.log 记过的改后哈希的文件不再改（再改一位可能正好改回原值）
   reset-persist       游戏没运行时，把测试目录的 DDModLoader\\save（全部存档位的旁路）改名为 save.old-<时间> 留底，
                       之后第一次读档是 empty。存档在别的方案下进过（旁路落后）、要重跑 P4 场景时用
-  status              当前方案、部署时间、DDModLoader\\cfg 里的文件、游戏是否在运行、真实安装是否被改动
+  status              当前方案、部署时间、DDModLoader\\cfg 里的文件、受管 DDModLoader.cfg 的状态、每个 DLL 实际会不会加载
+                      （和加载器、DDCore 同一套判定）、游戏是否在运行、真实安装是否被改动
   verify-real         只检查真实安装（基线文件和 rig.py 会写的全部位置），改动过时退出码为 1
-  compare-log         对比测试目录和真实安装的加载器日志
+  rebaseline-real     重记真实安装的基线（审核 D3-N4：用户自己往真实安装放了新的 dbghelp.dll 之后，verify-real 一直报同一条）：
+                      打印新旧指纹的差异，在终端里输入 yes 后才写 .rig.json；标准输入不是终端时拒绝
+  compare-log [左 右] 对比加载器日志（默认真实安装和测试目录的 DDModLoader.log，也可以给两个日志文件）：去掉行首的时间和级别，
+                      只比加载器自己的模块（诊断、配置、扫描、加载、加载器、摘要、版本、崩溃），运行标识、版本号、计数归一化；
+                      [DDCore] 和插件汇聚进来的行单独列出。新旧两种日志格式都认
   destroy             删除测试目录，只移除联接，不进入真实安装
 
 环境变量 DD_RIG_NAME 换测试目录（默认 DarkestDungeon_Dev），只接受 steamapps\\common 下的一层目录名，
@@ -48,6 +70,7 @@ save-log、destroy）开头都先检查测试目录本身：不是联接或符�
 import argparse
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -80,6 +103,16 @@ BASELINE_FILES = ("_windows/win64/Darkest.exe", "_windows/win64/dbghelp.dll")
 # 否则复制、删除会落到别处，例如真实安装（旧版本的测试目录、手工操作都可能留下这样的联接）
 OWN_WRITE_DIRS = ("_windows", "_windows/win64", "mods", "DDModLoader", "DDModLoader/cfg", "DDModLoader/log")
 LUA_CFG = "DDModLoader/cfg/DDLua.cfg"
+# 受管的加载器配置（审核 D3-B1）：每个方案都写，记进 managed，换方案时重写。真实安装里本来就有这个名字（GUI 写的），
+# 所以不进 rig_written_paths
+LOADER_CFG = "DDModLoader/cfg/DDModLoader.cfg"
+LOADER_CFG_MARK = "# rig.py deploy"  # 受管 cfg 第一行的开头；LoadDllConfig 跳过第二个字符不是 | 的行
+FORCE_FOLDER = "DD Mod Lib"  # 加载器和 DDCore 的强制目录（kForceLoadFolderName / kForceFolder），不读 cfg
+# 加载器 kExcludedDlls、DDCore IsExcludedDllName：这些名字两边都不扫描
+EXCLUDED_DLLS = frozenset({
+    "dbghelp.dll", "fmod.dll", "fmod64.dll", "fmodstudio.dll", "fmodstudio64.dll", "sdl2.dll", "glew32.dll", "glew64.dll",
+    "steam_api.dll", "steam_api64.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
+})
 SAVED_LOGS = PROJECT / "build" / "rig_logs"
 LOG_META = ".rig-log.json"  # save-log 写进副本目录的说明：方案、部署时间、保存时间
 
@@ -440,8 +473,9 @@ def own_dir_problems(extra=()):
 
 
 def managed_paths():
-    """deploy 记进 .rig.json 的 managed 只可能是这些：各方案的插件 DLL 和 files（相对测试目录，/ 分隔）。"""
-    paths = set()
+    """deploy 记进 .rig.json 的 managed 只可能是这些：各方案的插件 DLL 和 files（相对测试目录，/ 分隔），
+    以及每个方案都写的受管 DDModLoader.cfg。"""
+    paths = {LOADER_CFG}
     for profile in PROFILES.values():
         for mod, targets in profile["mods"].items():
             paths.update(f"mods/{mod}/{target}.dll" for target in targets)
@@ -590,7 +624,8 @@ def cmd_create(_):
     (RIG / "DDModLoader" / "log").mkdir(parents=True)
     cfg = REAL / "DDModLoader" / "cfg"
     if cfg.is_dir():
-        shutil.copytree(cfg, RIG / "DDModLoader" / "cfg")
+        # 真实安装的 DDModLoader.cfg 写的是真实安装的路径，在测试目录里一条都对不上；测试目录的由 deploy 按方案生成
+        shutil.copytree(cfg, RIG / "DDModLoader" / "cfg", ignore=shutil.ignore_patterns("DDModLoader.cfg", "DDModLoader.cfg.*"))
     print(f"联接 {sync_links()} 项")
     write_start()
     save_state({"baseline": real_fingerprint()})
@@ -631,6 +666,355 @@ def remove_lua_mod(name):
     return True
 
 
+# ---------------------------------------------------------------- DLL 的加载判定和受管 cfg（审核 D3-B1）
+# 照 loader/dllmain.cpp 的 ModLoaderThread、ScanAndLoadDLLs 和 core/src/plugin/discovery.cpp 的 DiscoverPlugins、Scanner：
+#   1. <游戏根目录>\mods\DD Mod Lib 递归，强制加载，不读 cfg；
+#   2. <游戏根目录>\mods 递归，跳过直接子目录 DD Mod Lib；
+#   3. 游戏根目录去掉两级（steamapps）\workshop\content\262060 递归；
+#   4. <游戏根目录>\DDModLoader\cfg\extra_mods.cfg 每行一个目录，递归。
+# 完整路径是「目录 + \ + 文件名」逐级拼出来的，游戏根目录是 dbghelp.dll 所在目录去掉两级（测试目录里就是 str(RIG)）。
+# 2–4 的 DLL：名字在排除名单里的不扫；和 DD Mod Lib 里某个 DLL 同名的跳过；其余按 common/dll_config.h：
+# NormalizeDllConfigPath（/ 换成 \、转小写）后在 cfg 里查，1 加载，0 和没列出都不加载。
+
+def normalize_cfg_path(path):
+    """NormalizeDllConfigPath：/ 换成 \\、逐字符转小写。cfg 的键和查的路径两边用同一个函数，非 ASCII 字母的大小写规则
+    和 towlower 不完全一样也不影响一致性（rig 写的路径和加载器拼的路径逐字符相同）。"""
+    return path.replace("/", "\\").lower()
+
+
+def parse_dll_config(text):
+    """LoadDllConfig：每行去掉结尾的 \\r\\n，长度至少 3、第二个字符是 | 的才算一条，第一个字符是 1 为启用；同一路径后写的覆盖先写的。"""
+    config = {}
+    for raw in text.split("\n"):
+        line = raw.rstrip("\r\n")
+        if len(line) < 3 or line[1] != "|":
+            continue
+        config[normalize_cfg_path(line[2:])] = line[0] == "1"
+    return config
+
+
+def read_dll_config(root):
+    """<root>\\DDModLoader\\cfg\\DDModLoader.cfg（_wfopen_s 的 r, ccs=UTF-8：有 BOM 时去掉）。没有文件时 None。"""
+    path = Path(root) / LOADER_CFG
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    return parse_dll_config(data.decode("utf-8-sig", errors="replace"))
+
+
+def walk_dlls(directory, skip_sub=None, depth=0):
+    """ScanAndLoadDLLs 的遍历：os.scandir 和 FindFirstFileW 是同一个系统调用，顺序相同；目录（联接、符号链接也算目录）递归，
+    只在这一层跳过名字等于 skip_sub 的子目录（_wcsicmp）；文件名以 .dll 结尾（PathMatchSpecW *.dll）的收下。"""
+    found = []
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return found  # 目录不存在或枚举不了：加载器写一条日志后跳过
+    for entry in entries:
+        full = directory + "\\" + entry.name
+        try:
+            is_dir = entry.is_dir() or entry.is_junction() or entry.is_symlink() and os.path.isdir(full)
+        except OSError:
+            continue
+        if is_dir:
+            if skip_sub and entry.name.lower() == skip_sub.lower():
+                continue
+            if depth < 32:  # 加载器不设上限；这里防联接成环
+                found += walk_dlls(full, None, depth + 1)
+        elif entry.name.lower().endswith(".dll"):
+            found.append(full)
+    return found
+
+
+def extra_mod_dirs(root):
+    """LoadExtraDirs / ReadExtraDirs：去掉行首的空格、制表符和结尾的 \\ /，空行跳过，原样当目录用。"""
+    path = Path(root) / "DDModLoader" / "cfg" / "extra_mods.cfg"
+    try:
+        text = path.read_bytes().decode("utf-8-sig", errors="replace")
+    except FileNotFoundError:
+        return []
+    dirs = []
+    for raw in text.split("\n"):
+        line = raw.rstrip("\r\n").lstrip(" \t").rstrip("\\/")
+        if line:
+            dirs.append(line)
+    return dirs
+
+
+def workshop_dir(root):
+    """游戏根目录去掉两级（PathRemoveFileSpecW 两次 / find_last_of 两次）再接 \\workshop\\content\\262060。"""
+    steamapps = root
+    for _ in range(2):
+        cut = max(steamapps.rfind("\\"), steamapps.rfind("/"))
+        if cut < 0:
+            break
+        steamapps = steamapps[:cut]
+    return steamapps + "\\workshop\\content\\262060"
+
+
+def scan_dlls(root):
+    """测试目录（或别的游戏根目录，字符串，不带结尾的 \\）扫描范围里的全部 DLL：[(区域, 完整路径)]，
+    区域是 forced（DD Mod Lib）、mods、workshop、extra。"""
+    mods = root + "\\mods"
+    forced = mods + "\\" + FORCE_FOLDER
+    found = []
+    if os.path.isdir(forced):
+        found += [("forced", path) for path in walk_dlls(forced)]
+    found += [("mods", path) for path in walk_dlls(mods, FORCE_FOLDER)]
+    workshop = workshop_dir(root)
+    if os.path.isdir(workshop):
+        found += [("workshop", path) for path in walk_dlls(workshop)]
+    for directory in extra_mod_dirs(root):
+        found += [("extra", path) for path in walk_dlls(directory)]
+    return found
+
+
+def pe_exports_all(data, names):
+    """common/pe_exports.h 的 PeExportsAll：只认 x64 映像，导出名表里 names 全都有才返回 True，结构不对一律 False。"""
+    import struct
+    try:
+        if data[:2] != b"MZ":
+            return False
+        nt = struct.unpack_from("<i", data, 0x3C)[0]
+        if nt < 0 or data[nt:nt + 4] != b"PE\0\0":
+            return False
+        machine, section_count = struct.unpack_from("<HH", data, nt + 4)
+        optional_size = struct.unpack_from("<H", data, nt + 20)[0]
+        optional = nt + 24
+        if machine != 0x8664 or struct.unpack_from("<H", data, optional)[0] != 0x20B:
+            return False
+        if struct.unpack_from("<I", data, optional + 108)[0] <= 0:  # NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT
+            return False
+        export_rva, export_size = struct.unpack_from("<II", data, optional + 112)
+        if export_rva == 0 or export_size < 40 or section_count == 0:
+            return False
+        sections = [struct.unpack_from("<8xIIII", data, optional + optional_size + 40 * i) for i in range(section_count)]
+
+        def offset(rva):
+            for virtual_size, virtual_address, raw_size, raw_pointer in sections:
+                if virtual_address <= rva < virtual_address + max(raw_size, virtual_size):
+                    value = rva - virtual_address + raw_pointer
+                    return value if value < len(data) else None
+            return None
+
+        directory = offset(export_rva)
+        if directory is None:
+            return False
+        name_count, names_rva = struct.unpack_from("<I4xI", data, directory + 24)
+        if name_count == 0 or name_count > len(data) // 4:
+            return False
+        table = offset(names_rva)
+        if table is None:
+            return False
+        exported = set()
+        for i in range(name_count):
+            at = offset(struct.unpack_from("<I", data, table + 4 * i)[0])
+            if at is not None:
+                end = data.find(b"\0", at)
+                if end >= 0:
+                    exported.add(data[at:end])
+        return all(name in exported for name in names)
+    except struct.error:
+        return False
+
+
+def is_new_protocol(path):
+    """DllIsNewProtocol：导出 DDPlugin_Query 和 DDPlugin_Load。读不了时 None。"""
+    try:
+        return pe_exports_all(Path(path).read_bytes(), (b"DDPlugin_Query", b"DDPlugin_Load"))
+    except OSError:
+        return None
+
+
+def dll_decisions(entries, config, pe_files=None):
+    """对 scan_dlls 的结果逐个判定，返回 [dict]：area、path、name、state、loads、new_protocol。state 是
+    forced（DD Mod Lib，强制）、core（DD Mod Lib 里的 DDCore.dll，早期 hook 加载）、excluded（排除名单，不扫）、
+    duplicate（和 DD Mod Lib 里的同名，跳过）、enabled（cfg 写 1）、disabled（cfg 写 0）、unlisted（cfg 里没有）、
+    core_outside（DD Mod Lib 之外的 DDCore.dll，启用了也没有人加载）。config 为 None（没有 cfg）时都按没列出处理。
+    pe_files：{完整路径: 读导出表用的文件}，check-cfg 模拟还没复制的插件时指向构建产物。"""
+    config = config or {}
+    pe_files = pe_files or {}
+    forced_names = set()
+    out = []
+    for area, path in entries:
+        name = path.rsplit("\\", 1)[-1].lower()
+        item = {"area": area, "path": path, "name": name, "new_protocol": None}
+        if name in EXCLUDED_DLLS:
+            item.update(state="excluded", loads=False)
+        elif area == "forced":
+            forced_names.add(name)  # DDCore 的 Scanner 收全部强制目录的名字；加载器只收加载成功的，这里按加载成功算
+            item.update(state="core" if name == "ddcore.dll" else "forced", loads=True)
+        elif name in forced_names:
+            item.update(state="duplicate", loads=False)
+        else:
+            listed = normalize_cfg_path(path) in config
+            enabled = listed and config[normalize_cfg_path(path)]
+            if enabled and name == "ddcore.dll":
+                item.update(state="core_outside", loads=False)
+            else:
+                item.update(state="enabled" if enabled else ("disabled" if listed else "unlisted"), loads=enabled)
+        if item["loads"] and item["state"] != "core":
+            item["new_protocol"] = is_new_protocol(pe_files.get(path, path))
+        out.append(item)
+    return out
+
+
+DECISION_TEXT = {
+    "forced": "强制加载（DD Mod Lib，不读 cfg）",
+    "core": "DDCore 本体（DD Mod Lib，早期 hook 加载）",
+    "excluded": "不扫描（排除名单）",
+    "duplicate": "不加载：DD Mod Lib 里已有同名 DLL",
+    "enabled": "加载：cfg 写 1",
+    "disabled": "不加载：cfg 写 0",
+    "unlisted": "不加载：cfg 里没有（默认不加载）",
+    "core_outside": "不加载：DD Mod Lib 之外的 DDCore.dll，加载器和 DDCore 都跳过它",
+}
+
+
+PROTOCOL_TEXT = {True: "新协议，由 DDCore 加载", False: "旧式，由加载器加载", None: "读不了导出表"}
+
+
+def decision_text(item):
+    text = DECISION_TEXT[item["state"]]
+    if item["loads"] and item["state"] != "core":
+        text += "，" + PROTOCOL_TEXT[item["new_protocol"]]
+    return text
+
+
+def show_path(path, root):
+    """测试目录里的路径显示成相对路径，别处（创意工坊、额外目录）原样。"""
+    prefix = root + "\\"
+    return path[len(prefix):] if path.lower().startswith(prefix.lower()) else path
+
+
+def profile_dll_paths(profile, root):
+    """方案部署的 DLL：{完整路径: 构建产物}，按 deploy 的写法拼（测试目录\\mods\\<目录>\\<名字>.dll）。"""
+    return {f"{root}\\mods\\{mod}\\{target}.dll": BUILD / f"{target}.dll"
+            for mod, targets in profile["mods"].items() for target in targets}
+
+
+def loader_cfg_text(profile_name, profile, entries, root):
+    """受管 DDModLoader.cfg 的内容：方案部署在 DD Mod Lib 之外的 DLL 写 1，扫描范围里其余的（排除名单和 DD Mod Lib 里的除外）写 0。
+    编码照 GUI：UTF-8 带 BOM、CRLF（LoadDllConfig 用 r, ccs=UTF-8 读，BOM 和 \\r 都去掉）。返回 (bytes, 启用, 禁用)。"""
+    wanted = {normalize_cfg_path(path) for path in profile_dll_paths(profile, root)
+              if not path.lower().startswith(f"{root}\\mods\\{FORCE_FOLDER}\\".lower())}
+    lines = [f"{LOADER_CFG_MARK} {profile_name} 生成：方案的插件写 1，测试目录扫描范围里其余不在 {FORCE_FOLDER} 的 DLL 写 0；换方案时重写"]
+    enabled, disabled, seen = [], [], set()
+    for area, path in entries:
+        key = normalize_cfg_path(path)
+        if area == "forced" or key in seen or path.rsplit("\\", 1)[-1].lower() in EXCLUDED_DLLS:
+            continue
+        seen.add(key)
+        if key in wanted:
+            enabled.append(path)
+            lines.append("1|" + path)
+        else:
+            disabled.append(path)
+            lines.append("0|" + path)
+    text = "\r\n".join(lines) + "\r\n"
+    return b"\xef\xbb\xbf" + text.encode("utf-8"), enabled, disabled
+
+
+def simulate_profile(profile, state, root):
+    """check-cfg：模拟在测试目录现在的文件上 deploy 这个方案之后的扫描结果。上一个方案记在 managed 里的 DLL 会被 deploy 删掉，
+    这个方案的 DLL 会被复制进去（还不在测试目录里的按构建产物读导出表）。返回 (entries, pe_files)。"""
+    managed = {normalize_cfg_path(f"{root}\\{relative}") for relative in state.get("managed", []) if relative.endswith(".dll")}
+    deployed = profile_dll_paths(profile, root)
+    entries = [(area, path) for area, path in scan_dlls(root) if normalize_cfg_path(path) not in managed]
+    present = {normalize_cfg_path(path) for _, path in entries}
+    forced_prefix = f"{root}\\mods\\{FORCE_FOLDER}\\".lower()
+    added = [path for path in deployed if normalize_cfg_path(path) not in present]
+    forced = [entry for entry in entries if entry[0] == "forced"] + [("forced", p) for p in added if p.lower().startswith(forced_prefix)]
+    rest = [entry for entry in entries if entry[0] != "forced"]
+    rest = [entry for entry in rest if entry[0] == "mods"] + [("mods", p) for p in added if not p.lower().startswith(forced_prefix)] \
+        + [entry for entry in rest if entry[0] != "mods"]
+    return forced + rest, {path: source for path, source in deployed.items() if normalize_cfg_path(path) not in present}
+
+
+def profile_problems(profile, root, decisions):
+    """按新规则核对一个方案：方案的插件都加载，方案外不在 DD Mod Lib 的 DLL 都被 cfg 显式禁用（不靠缺省）。"""
+    problems = []
+    by_path = {normalize_cfg_path(item["path"]): item for item in decisions}
+    for path in profile_dll_paths(profile, root):
+        item = by_path.get(normalize_cfg_path(path))
+        if item is None:
+            problems.append(f"{show_path(path, root)} 不在扫描结果里")
+        elif not item["loads"]:
+            problems.append(f"{show_path(path, root)}：{decision_text(item)}")
+    wanted = {normalize_cfg_path(path) for path in profile_dll_paths(profile, root)}
+    for item in decisions:
+        if item["area"] != "forced" and item["state"] not in ("excluded", "disabled", "duplicate") \
+                and normalize_cfg_path(item["path"]) not in wanted:
+            problems.append(f"方案外的 {show_path(item['path'], root)}：{decision_text(item)}（应当是 cfg 写 0）")
+    return problems
+
+
+def print_decisions(decisions, root, indent="  "):
+    groups = (("DD Mod Lib 强制加载", ("forced", "core")), ("cfg 启用（会加载）", ("enabled",)),
+              ("cfg 显式禁用", ("disabled",)), ("没列出（默认不加载）", ("unlisted",)),
+              ("和 DD Mod Lib 同名（跳过）", ("duplicate",)), ("DD Mod Lib 之外的 DDCore.dll", ("core_outside",)))
+    for title, states in groups:
+        items = [item for item in decisions if item["state"] in states]
+        if not items:
+            continue
+        print(f"{indent}{title}：")
+        for item in items:
+            note = "DDCore 本体，早期 hook 加载" if item["state"] == "core" else PROTOCOL_TEXT[item["new_protocol"]] if item["loads"] else ""
+            print(f"{indent}  {show_path(item['path'], root)}" + (f"（{note}）" if note else ""))
+    excluded = [item for item in decisions if item["state"] == "excluded"]
+    if excluded:
+        names = sorted({item["name"] for item in excluded})
+        print(f"{indent}另有 {len(excluded)} 个排除名单里的 DLL（{'、'.join(names)}），加载器和 DDCore 都不扫")
+
+
+def loader_cfg_status(state):
+    """测试目录 DDModLoader.cfg 的来历：返回一行说明。"""
+    path = RIG / LOADER_CFG
+    if not path.exists():
+        return "不存在：所有不在 DD Mod Lib 的 DLL 都不加载（旧版本 rig.py 部署的，重新 deploy 一次）"
+    if LOADER_CFG not in state.get("managed", []):
+        return "不是 rig 生成的（deploy 会改名备份）"
+    recorded = state.get("loader_cfg_sha1")
+    if recorded and recorded != sha1(path):
+        return f"由方案 {state.get('profile')} 生成，部署后被改过（GUI 或手工），按现在的内容判定"
+    return f"由方案 {state.get('profile')} 生成，部署后没改过"
+
+
+def cmd_check_cfg(args):
+    """离线检查（不写文件）：每个方案模拟部署后受管 cfg 让哪些 DLL 加载。"""
+    if not RIG.is_dir():
+        sys.exit(f"测试目录不存在：{RIG}")
+    state = load_state()
+    root = str(RIG)
+    names = args.profiles or list(PROFILES)
+    bad = 0
+    for name in names:
+        if name not in PROFILES:
+            sys.exit(f"没有方案 {name}，可选：{'、'.join(PROFILES)}")
+        profile = PROFILES[name]
+        entries, pe_files = simulate_profile(profile, state, root)
+        data, _, _ = loader_cfg_text(name, profile, entries, root)
+        # 判定走生成出来的文本（BOM、CRLF 原样解析），不走中间的集合
+        decisions = dll_decisions(entries, parse_dll_config(data.decode("utf-8-sig")), pe_files)
+        problems = profile_problems(profile, root, decisions)
+        missing = [str(source) for source in pe_files.values() if not Path(source).is_file()]
+        print(f"[{name}]" + ("" if not problems else f"  有 {len(problems)} 个问题"))
+        print_decisions(decisions, root)
+        for source in missing:
+            print(f"  （构建产物 {source} 不存在，deploy 会失败）")
+        for problem in problems:
+            print(f"  问题：{problem}")
+        bad += bool(problems)
+        if name == state.get("profile") and (RIG / LOADER_CFG).is_file():
+            current = (RIG / LOADER_CFG).read_bytes()
+            print("  测试目录现在的 DDModLoader.cfg " + ("和重新生成的相同" if current == data else
+                  "和重新生成的不同（测试目录里的 DLL 变了，或者被改过；重新 deploy 会重写）"))
+        print()
+    print(f"检查了 {len(names)} 个方案，{bad} 个有问题" if bad else f"检查了 {len(names)} 个方案，都没有问题")
+    sys.exit(1 if bad else 0)
+
+
 def cmd_deploy(args):
     require_stopped()  # tasklist 要几百毫秒，放在检查之前，让检查紧挨着写入（审核 R3B-备注1）
     require_rig()
@@ -649,12 +1033,15 @@ def cmd_deploy(args):
     state["managed_dirs"] = []
     save_state(state)  # 先记下已删除，后面复制失败也不会留下记录之外的目录
 
-    # 不是 rig 生成的 DDLua.cfg（手写的、别的工具留下的）会让场景和自检不在默认配置下运行：改名备份
-    stray_cfg = RIG / LUA_CFG
-    stray_backup = None
-    if os.path.lexists(stray_cfg):  # 是链接时改名的是链接本身
-        stray_backup = stray_cfg.with_name(f"DDLua.cfg.{time.strftime('%Y%m%d-%H%M%S')}.bak")
-        stray_cfg.rename(stray_backup)
+    # 不是 rig 生成的 DDLua.cfg（手写的、别的工具留下的）会让场景和自检不在默认配置下运行；不是 rig 生成的 DDModLoader.cfg
+    # （GUI 写的、旧版本 create 从真实安装复制来的）会被下面的受管 cfg 覆盖。上一个方案的已经删掉了，还在的都改名备份
+    stray_backups = []
+    for relative in (LUA_CFG, LOADER_CFG):
+        stray_cfg = RIG / relative
+        if os.path.lexists(stray_cfg):  # 是链接时改名的是链接本身
+            backup = stray_cfg.with_name(f"{stray_cfg.name}.{time.strftime('%Y%m%d-%H%M%S')}.bak")
+            stray_cfg.rename(backup)
+            stray_backups.append(backup)
 
     # 以下覆盖写入都经过 detach：目标是链接或硬链接时先移除这个名字再写（审核 R3B-阻断1）
     managed = []
@@ -692,14 +1079,30 @@ def cmd_deploy(args):
         state["managed_dirs"] = managed_dirs
         save_state(state)
 
-    state.update(profile=args.profile, managed=managed, managed_dirs=managed_dirs, deployed_at=time.time())
+    # 受管的 DDModLoader.cfg（审核 D3-B1）：插件都复制好以后按测试目录现在的文件扫描，方案的写 1、其余写 0
+    root = str(RIG)
+    entries = scan_dlls(root)
+    cfg_data, enabled, disabled = loader_cfg_text(args.profile, profile, entries, root)
+    cfg_path = RIG / LOADER_CFG
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    write_file(cfg_path, cfg_data)
+    managed.append(LOADER_CFG)
+    decisions = dll_decisions(entries, read_dll_config(RIG))
+    problems = profile_problems(profile, root, decisions)
+
+    state.update(profile=args.profile, managed=managed, managed_dirs=managed_dirs, deployed_at=time.time(),
+                 loader_cfg_sha1=sha1(cfg_path))
     save_state(state)
     if removed:
         print(f"已删除上一个方案的 Lua Mod 目录：{'、'.join(removed)}")
-    if stray_backup:
-        print(f"测试目录里有不是 rig 生成的 DDLua.cfg，已改名为 {stray_backup.name}")
+    for backup in stray_backups:
+        print(f"测试目录里有不是 rig 生成的 {backup.name.split('.cfg.')[0]}.cfg，已改名为 {backup.name}")
     for name in managed_dirs:
         print(f"Lua Mod：mods/{name}（标题 {project_title(RIG / 'mods' / name)}）")
+    print(f"受管的 {LOADER_CFG}：启用 {len(enabled)} 个" + (f"（{'、'.join(show_path(p, root) for p in enabled)}）" if enabled else "")
+          + f"，显式禁用 {len(disabled)} 个" + (f"（{'、'.join(show_path(p, root) for p in disabled)}）" if disabled else ""))
+    for problem in problems:
+        print(f"  警告：{problem}")
     print(f"已部署 {args.profile}，dbghelp.dll SHA1 {sha1(win64 / 'dbghelp.dll')}")
 
 
@@ -716,20 +1119,273 @@ ASSUME_UNKNOWN_ENV = "DD_LAYOUT_ASSUME_UNKNOWN"
 def run_env(args, exe_sha1):
     """游戏进程的环境变量（U1 修复 FE）：--candidate 设 DD_LAYOUT_CANDIDATE 为测试目录里 exe 的 SHA1，--assume-unknown 设
     DD_LAYOUT_ASSUME_UNKNOWN=1。DDCore 只在 exe 在测试目录里、值等于 SHA1、构建里有这个 SHA1 的候选记录时认候选开关
-    （game::DecideCandidate），这里只负责设。返回 (环境, 说明)。"""
-    env = dict(os.environ)
+    （game::DecideCandidate），这里只负责设。不给 --candidate 时去掉继承来的 DD_LAYOUT_CANDIDATE（审核 D2 备注 3：避免意外进入
+    候选模式）。返回 (环境, 说明)。"""
+    env = dict(os.environ)  # Windows 上 os.environ 的键是大写的，环境变量名不区分大小写
     notes = []
     if args.candidate:
         env[CANDIDATE_ENV] = exe_sha1
         notes.append(f"{CANDIDATE_ENV}={exe_sha1}")
-    elif CANDIDATE_ENV in env:
-        notes.append(f"继承的 {CANDIDATE_ENV}={env[CANDIDATE_ENV]}（没给 --candidate）")
+    else:
+        inherited = [key for key in env if key.upper() == CANDIDATE_ENV]
+        for key in inherited:
+            notes.append(f"去掉了继承的 {CANDIDATE_ENV}={env.pop(key)}（没给 --candidate，游戏进程里没有这个变量）")
     if args.assume_unknown:
         env[ASSUME_UNKNOWN_ENV] = "1"
         notes.append(f"{ASSUME_UNKNOWN_ENV}=1")
     elif ASSUME_UNKNOWN_ENV in env:
         notes.append(f"继承的 {ASSUME_UNKNOWN_ENV}={env[ASSUME_UNKNOWN_ENV]}（没给 --assume-unknown）")
     return env, notes
+
+
+# ---------------------------------------------------------------- 存档备份（审核 D2 应修 2）
+# 测试目录跑的是 Steam 版 exe（_windows\win64\Darkest.exe），存档经 ISteamRemoteStorage 写到 <Steam>\userdata\<账号>\262060\remote\profile_N
+# 和 steam_storage 的 global.json、steam_init.json，测试目录和真实安装共用（knowledge/dd1/campaign.md「存档」）。local_user 设备
+# （persist.options.json、persist.analytics.json）和离线版、-skipfeflow 路径的 profile_N 在「我的文档」\Darkest。DDCore 的存档旁路在
+# 游戏根目录的 DDModLoader\save，测试目录有自己的一份。三类都备份；真实安装的 DDModLoader\save 测试目录的运行不写，不备份。
+SAVE_BACKUPS = PROJECT / "build" / "rig_backup"
+SAVE_TEST_ENV = "DD_RIG_SAVE_TEST_ROOT"
+BACKUP_MANIFEST = "manifest.json"
+STEAM_APPID = "262060"
+
+
+class BackupError(Exception):
+    pass
+
+
+def steam_dir():
+    """Steam 客户端目录：注册表 HKCU\\Software\\Valve\\Steam 的 SteamPath，读不到时用 COMMON 往上两级（steamapps 的上一级）。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            value = winreg.QueryValueEx(key, "SteamPath")[0]
+        if value and os.path.isdir(value):
+            return Path(os.path.normpath(value))
+    except OSError:
+        pass
+    return COMMON.parent.parent
+
+
+def documents_dir():
+    """「我的文档」（SHGetFolderPathW CSIDL_PERSONAL，可能被移到别的盘），失败时用 ~\\Documents。"""
+    try:
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(32768)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buffer) == 0 and buffer.value:
+            return Path(buffer.value)
+    except (OSError, AttributeError):
+        pass
+    return Path.home() / "Documents"
+
+
+def save_locations():
+    """存档的三类位置和备份目录。环境变量 DD_RIG_SAVE_TEST_ROOT=<目录> 时（离线测试用）全部换到这个目录下：
+    <目录>\\userdata\\<账号>\\262060、<目录>\\Documents\\Darkest、<目录>\\rig_save（代替测试目录的 DDModLoader\\save）、
+    备份放 <目录>\\rig_backup。"""
+    test = os.environ.get(SAVE_TEST_ENV)
+    if test:
+        base = Path(os.path.abspath(test))
+        return {"test": True, "userdata": base / "userdata", "documents": base / "Documents" / "Darkest",
+                "sidecar": base / "rig_save", "backups": base / "rig_backup"}
+    return {"test": False, "userdata": steam_dir() / "userdata", "documents": documents_dir() / "Darkest",
+            "sidecar": RIG / "DDModLoader" / "save", "backups": SAVE_BACKUPS}
+
+
+def save_sources(locations):
+    """存在的存档目录：[(备份里的子目录名, 说明, 路径)]。"""
+    sources = []
+    userdata = locations["userdata"]
+    if userdata.is_dir():
+        for entry in sorted(os.scandir(userdata), key=lambda e: e.name):
+            path = Path(entry.path) / STEAM_APPID
+            if entry.name.isdigit() and path.is_dir():
+                sources.append((f"steam_{entry.name}", f"Steam 账号 {entry.name} 的 {STEAM_APPID}（remote 里是 profile_N 和 steam_storage）", path))
+    if locations["documents"].is_dir():
+        sources.append(("documents_Darkest", "我的文档\\Darkest（local_user 的 options、analytics，离线版和 -skipfeflow 的 profile_N）",
+                        locations["documents"]))
+    if locations["sidecar"].is_dir():
+        sources.append(("rig_DDModLoader_save", "测试目录的 DDModLoader\\save（DDCore 的存档旁路）", locations["sidecar"]))
+    return sources
+
+
+def restore_target_ok(locations, kind_key, target):
+    """restore-saves 只往这些位置写：<userdata>\\<数字>\\262060（子目录名和账号对得上）、文档的 Darkest、测试目录的 DDModLoader\\save，
+    都按当前模式（正式或测试）的位置算。"""
+    norm = lambda p: os.path.normcase(os.path.normpath(str(p)))
+    match = re.fullmatch(r"steam_(\d+)", kind_key)
+    if match:
+        return norm(target) == norm(locations["userdata"] / match.group(1) / STEAM_APPID)
+    if kind_key == "documents_Darkest":
+        return norm(target) == norm(locations["documents"])
+    if kind_key == "rig_DDModLoader_save":
+        return norm(target) == norm(locations["sidecar"])
+    return False
+
+
+def tree_size(path):
+    """(文件数, 总字节)，不跟随链接。"""
+    files = size = 0
+    for directory, dirs, names in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not is_link(os.path.join(directory, d))]
+        for name in names:
+            files += 1
+            size += os.lstat(os.path.join(directory, name)).st_size
+    return files, size
+
+
+def backup_saves(reason):
+    """把 save_sources 的目录复制到 <备份目录>\\<时间>\\<子目录名>，核对文件数和字节数，最后写 manifest.json（没有它的目录
+    restore-saves 不认）。返回 (备份目录, 记录)；出错时抛异常，留下的不完整目录没有 manifest。"""
+    locations = save_locations()
+    sources = save_sources(locations)
+    if not any(key.startswith("steam_") for key, _, _ in sources):
+        raise BackupError(f"{locations['userdata']} 下没有任何账号有 {STEAM_APPID} 目录，找不到 Steam 存档（Steam 装在别处？）")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = locations["backups"] / stamp
+    n = 1
+    while os.path.lexists(dest):
+        dest = locations["backups"] / f"{stamp}-{n}"
+        n += 1
+    dest.mkdir(parents=True)
+    records = []
+    for key, what, source in sources:
+        if is_link(source):
+            raise BackupError(f"{source} 是联接或符号链接，不备份（先确认它指向哪里）")
+        files, size = tree_size(source)
+        shutil.copytree(source, dest / key, symlinks=True)
+        copied = tree_size(dest / key)
+        if copied != (files, size):
+            raise BackupError(f"{source} 复制后对不上：来源 {files} 个文件 {size} 字节，备份 {copied[0]} 个文件 {copied[1]} 字节"
+                              "（复制时有程序在写？）")
+        records.append({"backup": key, "what": what, "source": str(source), "files": files, "bytes": size})
+    manifest = {"created_at": time.time(), "created_at_text": text_time(time.time()), "reason": reason, "test_mode": locations["test"],
+                "rig": str(RIG), "profile": load_state().get("profile") if STATE.exists() else None, "sources": records}
+    (dest / BACKUP_MANIFEST).write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding="utf-8")
+    return dest, records
+
+
+def print_backup(dest, records):
+    total_files = sum(r["files"] for r in records)
+    total_bytes = sum(r["bytes"] for r in records)
+    print(f"存档已备份到 {dest}（{len(records)} 处，{total_files} 个文件，{total_bytes} 字节，清单 {BACKUP_MANIFEST}）：")
+    for record in records:
+        print(f"  {record['source']} → {record['backup']}（{record['files']} 个文件，{record['bytes']} 字节）")
+    print(f"  恢复：python -B {Path(__file__).resolve().relative_to(PROJECT.parent).as_posix()} restore-saves \"{dest}\"（要在终端里确认）")
+
+
+def cmd_backup_saves(_):
+    require_stopped()  # 游戏运行时存档随时在写，备份可能是半截的
+    try:
+        dest, records = backup_saves("backup-saves")
+    except (OSError, shutil.Error, BackupError) as error:
+        sys.exit(f"存档备份失败：{error}")
+    print_backup(dest, records)
+
+
+def stdin_is_terminal():
+    """标准输入是不是用户的终端。Windows 上 NUL 也是字符设备，isatty() 对它返回 True（代理、计划任务常把标准输入接到 NUL），
+    所以再看句柄：控制台（GetConsoleMode 成功），或者 Git Bash（mintty）的伪终端管道（名字形如 \\msys-…-pty0-from-master）。
+    标准输入换成了没有文件描述符的对象（测试）时只看 isatty()。"""
+    stdin = sys.stdin
+    if not stdin or not stdin.isatty() and os.name != "nt":
+        return False
+    try:
+        fd = stdin.fileno()
+    except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+        return bool(stdin.isatty())
+    if os.name != "nt":
+        return os.isatty(fd)
+    import ctypes
+    import msvcrt
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetConsoleMode.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+    mode = ctypes.c_uint32()
+    if kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)):
+        return True
+    # FILE_NAME_INFO：DWORD 长度 + WCHAR 名字；FileNameInfo = 2
+    buffer = ctypes.create_string_buffer(4 + 2 * 1024)
+    kernel32.GetFileInformationByHandleEx.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    if not kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(handle), 2, buffer, len(buffer)):
+        return False
+    length = int.from_bytes(buffer.raw[:4], "little")
+    name = buffer.raw[4:4 + length].decode("utf-16-le", errors="replace")
+    return bool(re.search(r"\\(msys|cygwin)-[0-9a-f]+-pty\d+-from-master", name))
+
+
+def confirm_in_terminal(question):
+    """要用户在终端里输入 yes。标准输入不是终端（代理、脚本、重定向、NUL）时直接拒绝，不读输入。"""
+    if not stdin_is_terminal():
+        sys.exit("拒绝：标准输入不是终端。这一步要用户自己在终端里运行并输入 yes，脚本和代理不能代为确认")
+    try:
+        answer = input(question)
+    except EOFError:
+        answer = ""
+    if answer.strip() != "yes":
+        sys.exit(f"没有确认（输入的是 {answer.strip()!r}，不是 yes），什么都没有改")
+
+
+def cmd_restore_saves(args):
+    require_stopped()
+    locations = save_locations()
+    if not locations["test"]:
+        require_safe_root()  # 测试目录的 DDModLoader\save 也在恢复之列，测试目录本身被重定向时会写到别处
+    backup = Path(os.path.abspath(args.backup))
+    root = real_norm(locations["backups"])
+    if not inside(real_norm(backup), root) or real_norm(backup) == root or is_link(backup):
+        sys.exit(f"只接受 {locations['backups']} 下的备份目录：{backup}")
+    try:
+        manifest = json.loads((backup / BACKUP_MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        sys.exit(f"读不了 {backup / BACKUP_MANIFEST}（备份没做完，或者不是 backup-saves / run 做的备份）：{error}")
+    if bool(manifest.get("test_mode")) != locations["test"]:
+        sys.exit(f"这份备份是{'测试' if manifest.get('test_mode') else '正式'}模式做的，现在是{'测试' if locations['test'] else '正式'}模式"
+                 f"（环境变量 {SAVE_TEST_ENV}），拒绝恢复")
+    plan = []
+    for record in manifest.get("sources", []):
+        key, target = record.get("backup"), record.get("source")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_]+", key) or not isinstance(target, str):
+            sys.exit(f"manifest 里的记录不对：{record!r}")
+        target = Path(target)
+        if not restore_target_ok(locations, key, target):
+            sys.exit(f"manifest 里 {key} 的位置 {target} 不是现在认得的存档位置，拒绝恢复")
+        source = backup / key
+        if not source.is_dir() or is_link(source):
+            sys.exit(f"备份里没有 {key} 目录")
+        have = tree_size(source)
+        if have != (record.get("files"), record.get("bytes")):
+            sys.exit(f"备份里的 {key} 和 manifest 对不上（manifest {record.get('files')} 个文件 {record.get('bytes')} 字节，"
+                     f"现在 {have[0]} 个 {have[1]} 字节），拒绝恢复")
+        for level in (target, target.parent):
+            if is_link(level):
+                sys.exit(f"{level} 是联接或符号链接，拒绝写入")
+        plan.append((key, source, target, record))
+    if not plan:
+        sys.exit("manifest 里没有存档目录")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    print(f"备份 {backup}（{manifest.get('created_at_text')}，{manifest.get('reason')}）将覆盖：")
+    for key, source, target, record in plan:
+        now = tree_size(target) if target.is_dir() else None
+        print(f"  {target}")
+        print(f"    现在：" + (f"{now[0]} 个文件，{now[1]} 字节，改名为 {target.name}.before-restore-{stamp} 留底" if now else "不存在"))
+        print(f"    恢复成：{record['files']} 个文件，{record['bytes']} 字节（{key}）")
+    if subprocess.run(["tasklist", "/FI", "IMAGENAME eq steam.exe"], capture_output=True).stdout.lower().count(b"steam.exe"):
+        print("注意：Steam 正在运行。Steam 云同步可能把云端较新的存档再同步回来，或者把恢复的旧存档上传；"
+              "最好先退出 Steam（或在游戏属性里关掉 Steam 云），恢复后再打开，按提示选择保留本地文件")
+    confirm_in_terminal("输入 yes 恢复：")
+    require_stopped()
+    for key, source, target, record in plan:
+        if os.path.lexists(target):
+            aside = target.with_name(f"{target.name}.before-restore-{stamp}")
+            os.rename(target, aside)
+            print(f"{target} → {aside.name}")
+        shutil.copytree(source, target, symlinks=True)
+        got = tree_size(target)
+        print(f"已恢复 {target}（{got[0]} 个文件，{got[1]} 字节）" +
+              ("" if got == (record["files"], record["bytes"]) else "，和备份对不上！"))
 
 
 def cmd_run(args):
@@ -744,11 +1400,22 @@ def cmd_run(args):
     env, notes = run_env(args, exe_sha1)
     for note in notes:
         print(f"环境变量：{note}")
+    loading = [item for item in dll_decisions(scan_dlls(str(RIG)), read_dll_config(RIG))
+               if item["loads"] and item["area"] != "forced"]
+    print(f"按 {LOADER_CFG} 加载的 {FORCE_FOLDER} 之外的 DLL：" +
+          ("、".join(show_path(item["path"], str(RIG)) for item in loading) if loading else "没有") + f"（方案 {load_state().get('profile')}）")
+    # 审核 D2 应修 2：测试目录和真实安装共用 Steam 存档，候选模式在没确认的布局上会启用写能力。先备份，备份失败不启动
+    try:
+        backup, records = backup_saves(f"run{' --candidate' if args.candidate else ''}")
+    except (OSError, shutil.Error, BackupError) as error:
+        sys.exit(f"存档备份失败，不启动游戏：{error}")
+    print_backup(backup, records)
     log_dir = RIG / "DDModLoader" / "log"
     log_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
     meta = {"started_at": started, "exe_sha1": exe_sha1, "candidate": bool(args.candidate), "assume_unknown": bool(args.assume_unknown),
-            "env": {k: env[k] for k in (CANDIDATE_ENV, ASSUME_UNKNOWN_ENV) if k in env}, "seconds": None if args.no_kill else args.seconds}
+            "env": {k: env[k] for k in (CANDIDATE_ENV, ASSUME_UNKNOWN_ENV) if k in env}, "seconds": None if args.no_kill else args.seconds,
+            "save_backup": str(backup)}
     write_text_file(log_dir / RUN_META, json.dumps(meta, indent=1, ensure_ascii=False))
     process = subprocess.Popen(command, cwd=RIG, env=env)
     try:
@@ -762,8 +1429,10 @@ def cmd_run(args):
 
 def rig_written_paths():
     """rig.py 会往测试目录写、而真实安装里本不该有的文件和目录（相对游戏根目录）。
-    deploy 为插件建的目录（DD Mod Lib 除外，真实安装本来就有）也在内（审核 R2B-备注6）。"""
-    paths = {"_windows/win64/dbghelp.pdb", "start.bat", ".rig.json", f"DDModLoader/log/{RUN_META}", *managed_paths()}
+    deploy 为插件建的目录（DD Mod Lib 除外，真实安装本来就有）也在内（审核 R2B-备注6）。
+    受管的 DDModLoader.cfg 除外：真实安装里有 GUI 写的同名文件，real_install_problems 另查它是不是 rig 写的。"""
+    paths = {"_windows/win64/dbghelp.pdb", "start.bat", ".rig.json", f"DDModLoader/log/{RUN_META}",
+             *(path for path in managed_paths() if path != LOADER_CFG)}
     for profile in PROFILES.values():
         paths.update(f"mods/{mod}" for mod in profile["mods"] if mod not in COPIED_MODS)
     return sorted(paths)
@@ -776,8 +1445,15 @@ def real_install_problems():
     cfg = REAL / "DDModLoader" / "cfg"
     if cfg.is_dir():
         for entry in os.scandir(cfg):
-            if re.fullmatch(r"DDLua\.cfg\..*\.bak", entry.name, re.IGNORECASE):
-                problems.append(f"真实安装里有 DDModLoader/cfg/{entry.name}（rig.py deploy 备份 DDLua.cfg 时的名字）")
+            if re.fullmatch(r"DDLua\.cfg\..*\.bak|DDModLoader\.cfg\.\d{8}-\d{6}\.bak", entry.name, re.IGNORECASE):
+                problems.append(f"真实安装里有 DDModLoader/cfg/{entry.name}（rig.py deploy 备份 cfg 时的名字）")
+    try:
+        with open(REAL / LOADER_CFG, encoding="utf-8-sig", errors="replace") as handle:
+            first = handle.readline()
+    except OSError:
+        first = ""
+    if first.startswith(LOADER_CFG_MARK):
+        problems.append(f"真实安装的 {LOADER_CFG} 是 rig.py deploy 生成的（第一行：{first.strip()}）")
     lua_names = {name for profile in PROFILES.values() for name in profile.get("lua_mods", {})}
     for entry in os.scandir(REAL / "mods"):
         if entry.name in lua_names or entry.name.startswith("DDLuaTest_"):
@@ -828,6 +1504,15 @@ def cmd_status(_):
     print("DDModLoader\\cfg：" + ("、".join(names) if names else "（空）"))
     if (RIG / LUA_CFG).exists():
         print("  DDLua.cfg " + ("由当前方案生成" if LUA_CFG in state.get("managed", []) else "不是 rig 生成的：DDLua 不在默认配置下运行！"))
+    print(f"  DDModLoader.cfg {loader_cfg_status(state)}")
+    # 审核 D3-B1：每个 DLL 实际会不会加载，和加载器、DDCore 同一套判定（DD Mod Lib 强制；其余按 cfg，没列出就不加载）
+    root = str(RIG)
+    decisions = dll_decisions(scan_dlls(root), read_dll_config(RIG))
+    print("DLL 加载判定（按测试目录现在的文件和 DDModLoader.cfg）：")
+    print_decisions(decisions, root)
+    if state.get("profile") in PROFILES:
+        for problem in profile_problems(PROFILES[state["profile"]], root, decisions):
+            print(f"  和方案 {state['profile']} 不符：{problem}")
     for problem in own_dir_problems():
         print(f"测试目录有问题：{problem}")
     for problem in state_problems(state):
@@ -842,6 +1527,50 @@ def cmd_status(_):
 
 def cmd_verify_real(_):
     sys.exit(0 if verify_real() else 1)
+
+
+def cmd_rebaseline_real(_):
+    """审核 D3-N4：真实安装的基线文件是用户自己换的（例如 12-05 放进去的新 dbghelp.dll）时，经用户在终端里确认后重记基线。
+    基线文件是链接或硬链接时拒绝：那样的话它可能就是测试目录里的文件，重记会把写穿当成正常。"""
+    require_rig()
+    state = load_state()
+    old = state.get("baseline") or {}
+    new = {}
+    for name in BASELINE_FILES:
+        path = REAL / name
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            sys.exit(f"真实安装里没有 {name}，不能记录基线")
+        if is_link(path):
+            sys.exit(f"拒绝：真实安装的 {name} 是联接或符号链接，指向 {os.path.realpath(path)}")
+        if info.st_nlink > 1:
+            sys.exit(f"拒绝：真实安装的 {name} 有 {info.st_nlink} 个硬链接（可能和测试目录是同一个文件），先查清楚再重记")
+        new[name] = sha1(path)
+    print(f"基线记在 {STATE}" + (f"（上次重记：{text_time(state['baseline_recorded_at'])}）" if state.get("baseline_recorded_at") else ""))
+    changed = [name for name in BASELINE_FILES if old.get(name) != new[name]]
+    rig_loader = RIG / "_windows" / "win64" / "dbghelp.dll"
+    for name in BASELINE_FILES:
+        path = REAL / name
+        line = f"  {name}：{old.get(name, '（没有）')} → {new[name]}" if name in changed else f"  {name}：{new[name]}（不变）"
+        print(line + f"，修改时间 {text_time(path.stat().st_mtime)}，{path.stat().st_size} 字节")
+        if name in changed and name.endswith("dbghelp.dll"):
+            same = [label for label, other in (("测试目录现在的 dbghelp.dll", rig_loader), ("构建产物 DDModLoader.dll", BUILD / "DDModLoader.dll"))
+                    if other.is_file() and sha1(other) == new[name]]
+            print("    和" + "、".join(same) + "相同" if same else "    和测试目录的 dbghelp.dll、构建产物 DDModLoader.dll 都不同")
+    others = real_install_problems()
+    for problem in others:
+        print(f"  另外（不在基线里，重记基线不会消掉）：{problem}")
+    if not changed:
+        print("真实安装的基线文件和记录一致，不用重记")
+        return
+    print("重记之后 verify-real 以新的指纹为准。只在确认真实安装的这些文件是用户自己换的（不是 rig.py 写穿）时重记。")
+    confirm_in_terminal("输入 yes 重记基线：")
+    state = load_state()  # 等输入期间别的命令可能改过 .rig.json
+    state["baseline"] = new
+    state["baseline_recorded_at"] = time.time()
+    save_state(state)
+    print(f"已重记基线：{'、'.join(changed)}")
 
 
 def cmd_save_log(args):
@@ -1122,30 +1851,124 @@ def cmd_reset_persist(_):
           "之后照常写；要找回时把名字改回去")
 
 
+# 加载器日志的两种格式（审核 D3-S4）：
+#   新（b0e1864 起）：[2026-12-05 23:54:01.123] [INFO ] [模块] 文本；DDCore 和插件汇聚进来的 WARN/ERROR 同样格式，模块是 DDCore 或插件名
+#   旧：[DDModLoader] 文本，或 [DDModLoader] [DDCore] 文本；没有时间和级别
+LOG_NEW = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\] \[([A-Z]+) ?\] \[([^\]]*)\] (.*)")
+LOG_OLD = re.compile(r"\[DDModLoader\] (.*)")
+# loader/dllmain.cpp 里 LogInfo/LogWarn/LogError 的模块名，加上 Log(...) 不带标签时的「加载器」
+LOG_FORMAT_NAMES = {"new": "新格式", "old": "旧格式", "other": "不认得的格式"}
+LOADER_MODULES = ("诊断", "配置", "扫描", "加载", "加载器", "摘要", "版本", "崩溃")
+LOG_NOISE = (
+    (re.compile(r"运行标识 \d{8}-\d{6}-\d+"), "运行标识 <运行>"),
+    (re.compile(r"运行 \d{8}-\d{6}-\d+"), "运行 <运行>"),
+    (re.compile(r"加载器版本 [0-9][0-9.]*"), "加载器版本 <版本>"),
+    (re.compile(r"(成功|失败|未启用)(: | )\d+"), r"\1\2N"),  # 测试目录卸载了部分 Mod、cfg 也不同，数量和真实安装不同
+    (re.compile(r"读取 \d+ 条启用规则"), "读取 N 条启用规则"),
+    (re.compile(r"读取到 \d+ 条规则"), "读取到 N 条规则"),
+    (re.compile(r"线程 \d+"), "线程 N"),
+    (re.compile(r"\d+(\.\d+)? ?(ms|毫秒)"), "N ms"),
+)
+
+
+def parse_log_line(line):
+    """返回 (格式, 级别, 模块, 文本)；格式是 new、old 或 other（不认得的行，按加载器的行比较）。"""
+    m = LOG_NEW.fullmatch(line)
+    if m:
+        return "new", m.group(2), m.group(3), m.group(4)
+    m = LOG_OLD.fullmatch(line)
+    if m:
+        text = m.group(1)
+        if text.startswith("[DDCore] "):
+            return "old", "", "DDCore", text[len("[DDCore] "):]
+        return "old", "", "加载器", text
+    return "other", "", "加载器", line
+
+
 def normalized_log(path):
-    lines = []
-    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        if "DDModLoader 退出" in line or any(f"\\mods\\{name}\\" in line for name in UNINSTALLED_MODS):
+    """读一份加载器日志，返回 {"loader": [...], "core": [...], "aggregated": [...], "formats": {格式: 行数}}。
+    loader 是加载器自己模块的行（去掉时间，保留级别，归一化路径和每次不同的内容），参与 diff；core 是 [DDCore] 模块的行
+    （加载器写的 DDCore 启动信息和 DDCore 汇聚的 WARN/ERROR），aggregated 是插件汇聚进来的行，这两类只列出。
+    只在正常退出时才写的行（DDModLoader 退出、「运行 … 结束」的摘要）和测试目录卸载了的 Mod 的行去掉。"""
+    out = {"loader": [], "core": [], "aggregated": [], "formats": {}}
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if not raw.strip():
             continue
-        line = re.sub(r"成功: \d+", "成功: N", line)  # 测试目录卸载了部分 Mod，数量和真实安装不同
-        lines.append(line.replace(RIG.name, REAL.name).replace("_windowsnosteam", "_windows"))
-    return lines
+        fmt, level, module, text = parse_log_line(raw)
+        out["formats"][fmt] = out["formats"].get(fmt, 0) + 1
+        if "DDModLoader 退出" in text or re.match(r"运行 \S+ 结束", text) or any(f"\\mods\\{name}\\" in text for name in UNINSTALLED_MODS):
+            continue
+        text = text.replace(RIG.name, REAL.name).replace("_windowsnosteam", "_windows")
+        for pattern, repl in LOG_NOISE:
+            text = pattern.sub(repl, text)
+        shown = (f"[{level:<5}] " if level else "") + f"[{module}] {text}"
+        if module in LOADER_MODULES or fmt == "other":
+            out["loader"].append(shown)
+        elif module == "DDCore":
+            out["core"].append(shown)
+        else:
+            out["aggregated"].append(shown)
+    return out
 
 
-def cmd_compare_log(_):
-    require_rig()
+def dll_note(line, real_map, rig_map):
+    """diff 里带 DLL 路径的行：两边现在各自的判定（真实安装的 cfg 和测试目录的受管 cfg 不同，DLL 也不同），帮助判断差异的来源。
+    判定按现在的文件和 cfg 算，不是写日志那次运行时的；测试目录在那之后换过方案时可能对不上。"""
+    m = re.search(r"([A-Za-z]:\\[^\r\n]*?\.dll)", line, re.IGNORECASE)
+    if not m:
+        return ""
+    key = normalize_cfg_path(m.group(1))
+    real, rig = real_map.get(key), rig_map.get(key)
+    if real is None and rig is None:
+        return ""
+    if rig is None:
+        return f"    （现在只有真实安装里有这个 DLL：{DECISION_TEXT[real['state']]}）"
+    if real is None:
+        return f"    （现在只有测试目录里有这个 DLL：{DECISION_TEXT[rig['state']]}）"
+    return f"    （现在的判定，真实安装：{DECISION_TEXT[real['state']]}；测试目录：{DECISION_TEXT[rig['state']]}）"
+
+
+def cmd_compare_log(args):
+    if args.logs and len(args.logs) != 2:
+        sys.exit("compare-log 要么不给参数（真实安装和测试目录），要么给两个日志文件")
     relative = Path("DDModLoader") / "log" / "DDModLoader.log"
-    real_lines = normalized_log(REAL / relative)
-    rig_lines = normalized_log(RIG / relative)
-    # P1 新增的行都带 [DDCore] 前缀，分开统计；其余行必须和真实安装一致
-    core_lines = [line for line in rig_lines if "[DDCore]" in line]
-    rig_old = [line for line in rig_lines if "[DDCore]" not in line]
-    diff = list(difflib.unified_diff(real_lines, rig_old, "real", "rig（去掉 [DDCore] 行）", lineterm="", n=0))
-    print(f"[DDCore] 新增日志 {len(core_lines)} 行：")
-    for line in core_lines:
-        print("  " + line)
+    if args.logs:
+        left, right = Path(args.logs[0]), Path(args.logs[1])
+        left_name, right_name = str(left), str(right)
+    else:
+        require_rig()
+        left, right = REAL / relative, RIG / relative
+        left_name, right_name = "real", "rig"
+    for path in (left, right):
+        if not path.is_file():
+            sys.exit(f"没有日志：{path}")
+    a, b = normalized_log(left), normalized_log(right)
+    for name, log in ((left_name, a), (right_name, b)):
+        formats = "、".join(f"{LOG_FORMAT_NAMES[k]} {v} 行" for k, v in log["formats"].items())
+        print(f"{name}：{formats}；加载器的行 {len(log['loader'])}，[DDCore] {len(log['core'])}，插件汇聚 {len(log['aggregated'])}")
+    if set(a["formats"]) & {"new", "old"} != set(b["formats"]) & {"new", "old"}:
+        print("注意：两份日志的格式不同（一份是 b0e1864 之前的加载器写的），文本本身改过，逐行对不上是预期的")
+    for title, key in (("[DDCore] 模块的行（加载器写的 DDCore 启动信息、DDCore 汇聚的 WARN/ERROR），不参与比较", "core"),
+                       ("插件汇聚进来的行，不参与比较", "aggregated")):
+        for name, log in ((left_name, a), (right_name, b)):
+            if log[key]:
+                print(f"\n{title}（{name}，{len(log[key])} 行）：")
+                for line in log[key]:
+                    print("  " + line)
     print()
-    print("\n".join(diff) if diff else "旧式路径日志一致（路径已归一化）")
+    diff = list(difflib.unified_diff(a["loader"], b["loader"], left_name, right_name, lineterm="", n=0))
+    if not diff:
+        print("加载器自己的行一致（时间、运行标识、版本号、计数和测试目录名已归一化）")
+        return
+    real_map = rig_map = {}
+    if not args.logs:
+        real_map = {normalize_cfg_path(item["path"]): item
+                    for item in dll_decisions(scan_dlls(str(REAL)), read_dll_config(REAL))}
+        rig_map = {normalize_cfg_path(item["path"].replace(RIG.name, REAL.name)): item
+                   for item in dll_decisions(scan_dlls(str(RIG)), read_dll_config(RIG))}
+    print(f"加载器自己的行有差异（{sum(1 for line in diff if line[:1] in '+-' and line[:3] not in ('---', '+++'))} 行）：")
+    for line in diff:
+        print(line + (dll_note(line, real_map, rig_map) if line[:1] in "+-" and line[:3] not in ("---", "+++") else ""))
 
 
 def remove_tree(path):
@@ -1177,14 +2000,29 @@ def main():
         ("refresh", cmd_refresh),
         ("status", cmd_status),
         ("verify-real", cmd_verify_real),
-        ("compare-log", cmd_compare_log),
         ("destroy", cmd_destroy),
         ("reset-persist", cmd_reset_persist),
     ):
         commands.add_parser(name).set_defaults(handler=handler)
+    for name, handler, text in (
+        ("backup-saves", cmd_backup_saves, "游戏没运行时备份 Steam 存档、我的文档\\Darkest、测试目录的 DDModLoader\\save 到 build/rig_backup/<时间>/"),
+        ("rebaseline-real", cmd_rebaseline_real, "打印真实安装基线文件的新旧指纹，在终端里输入 yes 后重记 .rig.json 的 baseline"),
+    ):
+        commands.add_parser(name, help=text, description=text).set_defaults(handler=handler)
     deploy = commands.add_parser("deploy")
     deploy.add_argument("profile", choices=PROFILES)
     deploy.set_defaults(handler=cmd_deploy)
+    check_cfg = commands.add_parser("check-cfg", description="离线检查（不写文件）：按测试目录现在的文件模拟部署各方案，"
+                                    "列出生成的 DDModLoader.cfg 让哪些 DLL 加载；有问题时退出码为 1")
+    check_cfg.add_argument("profiles", nargs="*", help="方案名，不给时检查全部")
+    check_cfg.set_defaults(handler=cmd_check_cfg)
+    restore = commands.add_parser("restore-saves", description="把 backup-saves 或 run 做的存档备份恢复回原位置（终端里输入 yes 确认）")
+    restore.add_argument("backup", help="备份目录，build/rig_backup/<时间>")
+    restore.set_defaults(handler=cmd_restore_saves)
+    compare = commands.add_parser("compare-log", description="对比加载器日志：去掉时间和级别前缀，只比加载器自己的模块，"
+                                  "[DDCore] 和插件汇聚的行单独列出；新旧两种格式都认")
+    compare.add_argument("logs", nargs="*", help="两个 DDModLoader.log；不给时比较真实安装和测试目录")
+    compare.set_defaults(handler=cmd_compare_log)
     run = commands.add_parser("run")
     run.add_argument("--seconds", type=int, default=45)
     run.add_argument("--intro", action="store_true", help="不跳过开场动画")

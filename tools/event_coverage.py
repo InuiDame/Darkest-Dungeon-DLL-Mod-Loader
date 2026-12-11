@@ -18,7 +18,8 @@ DEFAULT_OUT = ROOT / "docs" / "07-event-coverage.md"
 # 主题不在日志的情况和备注。key 是主题名，value 是表格备注
 NOTES = {
     "native.AwardAchievementEvent": "没有 Listener<T const> 类型描述符（游戏里没有派发点），无法用 __RTDynamicCast 伪造，不可用",
-    "query.TownGoldInterestBuffQuery": "游戏没有 Listener 类型描述符（没有派发点），不可用",
+    "query.TownGoldInterestBuffQuery": "游戏没有 Listener 类型描述符（没有派发点），不可用；`interest` 字段从 U1 第四轮修复续 FI 起只读"
+                                       "（`QueryDefs` 的 writable=false，主题本身仍按 Query 报可写，没有可写的字段）",
     "native.OptionsSavedEvent": "没有游戏监听者，伪造 COL 和虚表注册（见 knowledge/dd1/events.md）",
     "native.PositiveQuirkTreatedEvent": "没有游戏监听者，伪造虚表注册",
     "native.PostOnStartTownVisitEvent": "没有游戏监听者，伪造虚表注册",

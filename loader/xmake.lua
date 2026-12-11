@@ -8,6 +8,8 @@ target("DDModLoader")
 
     set_pcxxheader("pch.h")
     add_files("dllmain.cpp", "DDModLoader.rc", "proxy.def")
+    -- U1 第四轮修复 FG（审核 D 的 D3-S1）：主菜单版本号按清单核对（特征码解析、依据求值），和 DDCore 同一份 layout_check.cpp
+    add_files("../core/src/game/layout_check.cpp")
     add_headerfiles("*.h")
     add_includedirs(".", "../common", "../core/src/game")
     add_defines("DDMODLOADER_EXPORTS", "_WINDOWS", "_USRDLL")

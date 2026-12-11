@@ -13,6 +13,7 @@
 | [06-workflow.md](06-workflow.md) | 阶段流程、验收分级、工具、派发和审核简报 |
 | [07-event-coverage.md](07-event-coverage.md) | 事件主题覆盖表，由 `tools/event_coverage.py` 从 `test_events` 日志生成 |
 | [08-handoff.md](08-handoff.md) | 接手说明：当前状态、下一步、未验证项、已知限制、遗留整理项 |
+| [12-built-in-features.md](12-built-in-features.md) | 面向 MOD 制作者的预制功能说明（随安装包发布）：预制 DLL 用法、DDCore 新协议插件的 9 类 SDK 接口 |
 | [09-lua-scenario.md](09-lua-scenario.md) | Lua 运行时的用户场景验收：部署、存档、流程、检查脚本 |
 | [10-p4-scenario.md](10-p4-scenario.md) | P4（Effect、Buff、持久化）的用户场景验收：scenario4 方案、DDShield 的 Lua 复刻、存档读档、检查脚本 |
 | [11-candidate-scenario.md](11-candidate-scenario.md) | 游戏更新后、accept 之前的候选版本场景（U1）：candidate 方案、`rig.py run --candidate`、每一步触发的布局项、`candidate_check.py` |

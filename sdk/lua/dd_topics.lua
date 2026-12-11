@@ -2693,7 +2693,7 @@
 ---游戏询问 TownGoldInterestBuffQuery：可写结果字段，不能取消（不可用：没有 Listener<T> 虚表：游戏没有对应的 Listener 类型描述符（类型没有派发点，无法用 __RTDynamicCast 伪造））
 ---@class dd.fields.query.TownGoldInterestBuffQuery
 ---@field name string
----@field interest integer 可写
+---@field interest integer
 ---query.TownGoldInterestBuffQuery 的事件负载，只在回调执行期间有效
 ---@class dd.ev.query.TownGoldInterestBuffQuery : dd.Event, dd.fields.query.TownGoldInterestBuffQuery
 ---query.TownGoldInterestBuffQuery 的 dd.wait_event 快照
