@@ -26,7 +26,7 @@
 | --- | --- |
 | 配置环境 | `source DD.ModLoader/tools/env.sh`，默认不部署进真实安装 |
 | 配置并构建 | `dd_config`，然后 `xmake build <目标>` |
-| 测试目录 | `python -B DD.ModLoader/tools/rig.py <命令>`，`status`、`deploy`、`run`、`save-log`、`compare-log`、`verify-real` 等，见 `--help`。`deploy <方案>` 同时写一份受管的 `DDModLoader\cfg\DDModLoader.cfg`：方案部署的插件启用，测试目录里其余不在 `DD Mod Lib` 的 DLL（`mods\DDShield`、`hero_level_cap`、`BeaconDLL` 等）显式禁用（加载器和 DDCore 对 cfg 里没列出的 DLL 一律不加载）；`status` 列出每个 DLL 实际会不会加载，`check-cfg [方案...]` 离线模拟各方案（不写文件） |
+| 测试目录 | `python -B DD.ModLoader/tools/rig.py <命令>`，`status`、`deploy`、`run`、`save-log`、`compare-log`、`verify-real` 等，见 `--help`。`deploy <方案>` 同时写一份受管的 `DDModLoader\cfg\DDModLoader.cfg`：方案部署的插件启用，测试目录里其余不在 `DD Mod Lib` 的 DLL（`mods\DDShield`、`BeaconDLL` 等）显式禁用（加载器和 DDCore 对 cfg 里没列出的 DLL 一律不加载）；`status` 列出每个 DLL 实际会不会加载，`check-cfg [方案...]` 离线模拟各方案（不写文件） |
 | 存档备份 | `rig.py run` 每次启动游戏之前把存档（全部账号的 `<Steam>\userdata\<账号>\262060`、文档目录的 `Darkest`、测试目录的 `DDModLoader\save`）复制到 `build/rig_backup/<时间>/`，打印备份位置，备份失败就不启动（测试目录不隔离存档，Steam 存档和真实安装共用、还会云同步，ADR 0036）。游戏没运行时单独备份：`rig.py backup-saves`；恢复：`rig.py restore-saves build/rig_backup/<时间>`，要在终端里输入 `yes`，游戏在运行、清单对不上、标准输入不是终端时拒绝，被覆盖的目录改名保留 |
 | 真实安装的基线 | `rig.py rebaseline-real`：打印真实安装基线文件（`dbghelp.dll` 等）的新旧指纹，在终端里输入 `yes` 才重记 `.rig.json` 的 baseline。用户自己往真实安装里装了新构建以后用，代理不运行 |
 | 保存一次运行的日志 | `python -B DD.ModLoader/tools/rig.py save-log <名字>`，复制到 `build/rig_logs/<名字>/`，保留修改时间并记下方案和部署时间，同名拒绝 |

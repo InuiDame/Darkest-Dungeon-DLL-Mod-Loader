@@ -7,7 +7,7 @@
 ## 准备
 
 - 在 guest 上构建：`source DD.ModLoader/tools/env.sh`，`dd_config`，`xmake build DDCore DDModLoader DDLua test_events test_combat probe_layout`。
-- 先 `tasklist` 确认没有 `Darkest.exe` 在运行，`python -B DD.ModLoader/tools/rig.py deploy candidate`（DDCore、DDLua、`test_events`、`test_combat`、`probe_layout`，不带 Lua Mod）。`deploy` 同时写一份受管的 `DDModLoader\cfg\DDModLoader.cfg`：方案里的三个测试插件启用，测试目录里别人放的 DLL（`mods\DDShield`、`HeroLevelCap`、`Arena  Bosses` 的 `BeaconDLL`）禁用。加载器和 DDCore 对 cfg 里没列出的 DLL 一律不加载，不要手改这份 cfg、也不要在 GUI 里改测试目录的启用状态（下次 `deploy` 会重写它）。
+- 先 `tasklist` 确认没有 `Darkest.exe` 在运行，`python -B DD.ModLoader/tools/rig.py deploy candidate`（DDCore、DDLua、`test_events`、`test_combat`、`probe_layout`，不带 Lua Mod）。`deploy` 同时写一份受管的 `DDModLoader\cfg\DDModLoader.cfg`：方案里的三个测试插件启用，测试目录里别人放的 DLL（`mods\DDShield`、`Arena  Bosses` 的 `BeaconDLL`）禁用。加载器和 DDCore 对 cfg 里没列出的 DLL 一律不加载，不要手改这份 cfg、也不要在 GUI 里改测试目录的启用状态（下次 `deploy` 会重写它）。
 - `rig.py status` 确认：方案是 `candidate`、真实安装未被改动、`test_events`、`test_combat`、`probe_layout` 三行是「会加载」、`DDShield` 是「配置已禁用」。
 - 用一个测试存档，不要用正在玩的：`test_combat` 会给英雄临时加 buff（90 帧内删掉），`test_events` 会把英雄受到的伤害减半、交替取消压力效果。存档要满足：
   - 在城镇里，名册里有至少 4 个英雄，钱够招募、升级一次技能、治疗一次怪癖；

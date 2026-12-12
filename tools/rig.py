@@ -9,7 +9,7 @@
                       方案外的 DDModLoader\\cfg\\DDLua.cfg、DDModLoader.cfg 改名备份。
                       另写一份受管的 DDModLoader\\cfg\\DDModLoader.cfg（U1 修复 FG，审核 D3-B1）：加载器和 DDCore 对不在
                       mods\\DD Mod Lib 里的 DLL 默认不加载，只认这份 cfg 里的 1|<完整路径>。方案部署在 DD Mod Lib 之外的插件写 1，
-                      测试目录扫描范围里其余的 DLL（mods\\DDShield\\DDShield.dll、hero_level_cap、BeaconDLL 等）写 0，
+                      测试目录扫描范围里其余的 DLL（mods\\DDShield\\DDShield.dll、BeaconDLL 等）写 0，
                       哪些第三方 DLL 在跑由方案决定，不靠缺省。扫描范围和路径写法照加载器：mods 下递归（联接也进入）、
                       创意工坊 ..\\..\\workshop\\content\\262060、extra_mods.cfg 列的目录
   check-cfg [方案...] 离线检查：按测试目录现在的文件模拟部署各方案（不写任何文件），列出生成的 DDModLoader.cfg 让哪些 DLL 加载，

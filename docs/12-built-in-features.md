@@ -19,9 +19,8 @@ If your mod ships a DLL with the same name, the loader only uses the copy here. 
 3. [custom_type_effects：自定义技能类型触发器 / Custom Skill Type Triggers](#custom-skill-type-triggers)
 4. [dd_immune：kill / control / capture 免疫 / Kill, Control and Capture Immunity](#kill-control-and-capture-immunity)
 5. [SpineFix：spine 2.1 切片时间线与混合模式 / Spine 2.1 Timeline and Blend Mode Fixes](#spine-2-1-timeline-and-blend-mode-fixes)
-6. [hero_level_cap：英雄等级上限 / Per-class Hero Level Cap](#per-class-hero-level-cap)
-7. [level_up_buff：升级时附加自定义 Buff / Custom Buffs on Level Up](#custom-buffs-on-level-up)
-8. [hero_aura：英雄职业光环 Buff / Hero Class Aura Buffs](#hero-class-aura-buffs)
+6. [level_up_buff：升级时附加自定义 Buff / Custom Buffs on Level Up](#custom-buffs-on-level-up)
+7. [hero_aura：英雄职业光环 Buff / Hero Class Aura Buffs](#hero-class-aura-buffs)
 
 <!-- /TOC -->
 
@@ -786,137 +785,6 @@ cfg: repaired-timelines=... blend-modes=... additive=... max-passes=... verbose=
   If your mod relies on frame-animation looping or special blend modes, state that the loader is required; the .skel file alone will not produce these effects in the original game.
 
 
-<a id="per-class-hero-level-cap"></a>
-## hero_level_cap：英雄等级上限 / Per-class Hero Level Cap
-
-
-在原版 6 级上限之外，允许按职业把最高等级提到更高（1~20）。等级、经验、技能解锁和 UI 都按新上限走。
-Raises the per-class resolve level cap above the vanilla 6 (1~20). Level, XP, skill unlocks and the UI all follow the new cap.
-
-
-### 一、用法 / Usage
-
-1. 在英雄 info 文件顶层加一行 level_cap:，与 DDShield 的 shield:、dd_immune 的 immune: 同款真实块，不需要 // 注释。
-   Add one level_cap: line at the top level of a hero's info file, like DDShield's shield: and dd_immune's immune:. No // comment needed.
-
-   level_cap: .max 7
-   resistances: ...
-   combat_skill: ...
-
-   文件写在 <你的 MOD>/heroes/<英雄>/<英雄>.info.darkest。
-   Put the file at <your mod>/heroes/<hero>/<hero>.info.darkest.
-
-   也接受 level_cap: 7 和 level_cap: .cap 7 两种写法。
-   level_cap: 7 and level_cap: .cap 7 are also accepted.
-
-2. 不写这一行就是原版 6 级上限。取值 1~20，超出会被夹到边界。同一职业多处配置时按本地 MOD、创意工坊 MOD、游戏本体的优先级覆盖。
-   Without the line the cap stays at the vanilla 6. Values are clamped to 1~20. For the same class, local mods override Workshop mods, which override the base game.
-
-3. 改完 info 必须重启游戏。这个块只在启动时读取一次。
-   Restart the game after editing the info file; the block is read once at startup.
-
-
-### 二、经验上限与梯度 / XP Cap and Gradient
-
-* 阈值表来自 campaign/roster/roster.variables.json 的 resolve_level_thresholds。原版是 7 项 [0,2,8,14,24,36,48]，最后一项 48 就对应 6 级。
-  The threshold table comes from resolve_level_thresholds in campaign/roster/roster.variables.json. Vanilla has 7 entries [0,2,8,14,24,36,48], and the last entry 48 corresponds to level 6.
-
-* 安装器把这张表补成 8 项（末尾加 60），所以 7 级需要 60 XP；插件按最后一段步长（12）继续外推，8 级起每级再加 12。
-  The installer extends the table to 8 entries (appending 60), so level 7 needs 60 XP. The plugin extrapolates with the last step (12), so every level past 7 costs another 12.
-
-* 满级后经验不再增长，与原版满级行为一致：插件把超额 XP 收回该职业上限对应的阈值（6 级职业仍是 48，7 级职业是 60）。
-  At max level XP stops growing, the same as vanilla: excess XP is pulled back to the threshold of that class's cap (48 for a level-6 class, 60 for level 7).
-
-* 想支持更高的全局上限（例如 10 级），需要把 roster.variables.json 继续补项（每级 +12）后重新安装或手工修改。表长决定 UI 能算到的最大等级。
-  For a higher global ceiling (for example level 10), extend roster.variables.json by another entry per level (+12), then reinstall or edit it by hand. The table length decides the highest level the UI can compute.
-
-
-### 三、等级图标（已带 7~10 级）/ Level Icons (7~10 bundled)
-
-* 徽章底色：shared/resolve_level_bar/resolve_level_bar_number_background_lvl<N>.png 与同目录的 _glow_lvl<N>.png，原版 64×64，只有 lvl0~lvl6。第 N 级要这两张 lvl<N>。
-  Badge background: shared/resolve_level_bar/resolve_level_bar_number_background_lvl<N>.png and _glow_lvl<N>.png in the same folder. The originals are 64x64 and only cover lvl0~lvl6. Level N needs both lvl<N> files.
-
-* 安装器已预装 7~10 级徽章，沿原版顺序继续换色（7 紫、8 青、9 品红、10 冷白），金色外框沿用原版 6 级样式。11 级起需要自备，或改 tools/gen_level_icons.py 里的 RAMP 重新生成。
-  The installer ships badges for levels 7~10, continuing the original color order (7 purple, 8 cyan, 9 magenta, 10 cold white) on the vanilla level-6 gold frame. Levels 11 and up need your own art, or extend RAMP in tools/gen_level_icons.py and regenerate.
-
-* 名册卡片底图：campaign/town/roster/rosterelement_res<N>.png，原版只有 res1~res6。安装器会用 res6 复制生成 res7~res20 避免缺图，玩家可以自行替换成更好看的版本。
-  Roster card frame: campaign/town/roster/rosterelement_res<N>.png. The originals only cover res1~res6. The installer copies res6 to res7~res20 so nothing is missing, and players may replace them with their own art.
-
-* 缺图不会导致崩溃，但会显示占位图或沿用上一级外观。等级本身仍然生效。
-  Missing art does not crash the game; it shows a placeholder or the previous tier's look. The level itself still works.
-
-
-### 四、称号本地化 / Level Titles
-
-* 英雄详情页的称号来自 str_resolve_<等级>，原版只有 str_resolve_0~6。没补本地化时，7 级会显示 [<str_resolve_7>] 这样的未解析占位符，这是正常的，不影响等级、经验和技能。
-  The hero panel title comes from str_resolve_<level>, and the originals only cover str_resolve_0~6. Without localization, level 7 shows an unresolved placeholder such as [<str_resolve_7>]. This is expected and does not affect level, XP or skills.
-
-* 安装器会把 localization\hero_level_cap.string_table.xml 放进游戏 localization 目录，里面是 7~10 级的中英称号（神话/不朽/超凡/圣临）。文件名与本体表格不重名，不会覆盖 miscellaneous / heroes 等原版文件。
-  The installer puts localization\hero_level_cap.string_table.xml into the game's localization folder with English and Chinese titles for levels 7~10. The name does not collide with the vanilla tables, so miscellaneous / heroes and the rest stay untouched.
-
-* 部分语言（schinese 等）实际从 .loc2 二进制读取，所以这份 XML 是模板。要显示文字，把它转成同名 .loc2（hero_level_cap.loc2）放进同一目录；转好的文件也可以放回安装器的 hero_level_cap\localization，之后安装会一起带上。
-  Some languages (schinese and others) are loaded from .loc2 binaries, so the XML is a template. Compile it into a same-named .loc2 (hero_level_cap.loc2) and drop it in the same folder; you may also put the result back into the installer's hero_level_cap\localization so later installs ship it.
-
-* 要支持更高等级，在同一个 XML 里按格式继续追加 str_resolve_11 及之后的键。
-  For higher levels, append str_resolve_11 and later keys to the same XML in the same format.
-
-
-### 五、排错 / Troubleshooting
-
-日志位置 / Log file: <游戏根目录 / game root>\DDModLoader\log\hero_level_cap.log
-
-* level cap from info: class=xxx cap=7 表示 info 行被读到；没有这行说明路径或职业名不对。
-  level cap from info: class=xxx cap=7 means the info line was read; if it is missing, the path or class name is wrong.
-
-* installed: ...（四处补丁都必须 writeback=true）。出现 Incompatible game version 说明游戏更新了，需要重新适配。
-  installed: ... (all four patches must report writeback=true). Incompatible game version means the game was updated and the plugin needs to be re-adapted.
-
-* live thresholds loaded: 8 entries, last=60 表示阈值表已是 8 项；如果仍是 7 entries, last=48，说明 roster.variables.json 没被替换。
-  live thresholds loaded: 8 entries, last=60 means the table has 8 entries; 7 entries, last=48 means roster.variables.json was not replaced.
-
-* cap hit: class=xxx xp=60 cap=7 level=7.00 表示达到该职业上限，经验由游戏原生 clamp 封在阈值表末项。
-  cap hit: class=xxx xp=60 cap=7 level=7.00 means the class cap was reached; XP is held at the last
-  threshold by the game's native clamp.
-
-* 7 级英雄进地牢/开门时闪退、Windows 事件日志显示 0xC0000005、错误模块 Darkest.exe、偏移 4D6501：
-  这是游戏按等级过滤遭遇/掉落表时的空数组越界 bug（原版 entry 上限是 6 级）。本版本在入口 detour
-  临时把查询等级压到 6，并先探测候选数；候选为空时换用有候选的类别/hash，实在没有则返回静态零 entry，
-  不让原函数取 `entries[-1]`。日志需出现 `loot level-filter +4D642A (writeback=true)` 和
-  `loot select +4D6340 (detour=true)`；`loot select fallback` 表示触发了兜底。
-  若仍崩，把事件日志和这些行一起反馈。
-  Level-7 heroes crashing on entering a dungeon, with 0xC0000005 in Darkest.exe at 4D6501: a vanilla
-  empty-array bug when filtering encounter/loot tables by level (entries cap at level 6). The entry
-  detour clamps the query level to 6 and pre-checks candidates; if none match, it swaps in a
-  category/hash that has candidates, or returns a static zero entry. The log should show
-  `loot level-filter +4D642A (writeback=true)` and `loot select +4D6340 (detour=true)`;
-  `loot select fallback` means the fallback was used. Send event details with these log lines if it crashes.
-
-* 面板显示 6 但日志里 level=7：先看阈值表项数（第三条），再确认名册底图 res<N> 是否存在。
-  Panel shows 6 while the log says level=7: check the table length first (third item), then whether the roster frame res<N> exists.
-
-* 启动后约 1 秒闪退、app.log 停在 `Post-crash check saved timestamp`：
-  `shared\resource_manager.setup` 的 `max_resource_entries`（默认 2097152）为了装更多 MOD 被调大，
-  且装了很多 MOD 时曾与本插件在 DllMain 里扫描 MOD 目录的操作冲突。本版本已把扫描与补丁移到工作线程，
-  **不再依赖该值的大小**，可按需调大以装更多 MOD。若调大后仍闪退，请查 Windows 事件查看器的异常模块。
-  Crash about one second after launch with app.log stopping at `Post-crash check saved timestamp`: raising
-  `max_resource_entries` in `shared\resource_manager.setup` (default 2097152) to load more mods used to
-  conflict with this plugin's MOD-directory scan inside DllMain. This build moves that work to a worker
-  thread and **no longer depends on that value** — raise it as needed. If it still crashes, check the
-  faulting module in Windows Event Viewer.
-
-
-### 六、已知限制 / Known Limits
-
-* 阈值表是全局一张，插件按职业过滤（XP 收回 + GetResolveLevel 截断）。工具提示里的经验上限显示的是表的最后一项，所以 6 级职业满级会显示 48/60 而不是 48/48。
-  The threshold table is global and the plugin filters per class (XP pullback plus a GetResolveLevel clamp). The tooltip's XP ceiling shows the table's last entry, so a maxed level-6 class reads 48/60 instead of 48/48.
-
-* 只适配安装器内置的基准版本。游戏更新后若日志出现版本不匹配或补丁未装上，需要重新适配。
-  Only the baseline build bundled with the installer is supported. If the log reports a version mismatch or a patch was not applied after a game update, the plugin needs to be re-adapted.
-
-* 满级后经验不再增长的实现依赖对象类型校验，只对真实角色对象生效；非角色对象上不会写入任何字节。
-  The XP pullback validates the object type and only writes on real actor objects; nothing is written on any other object.
-
-
 <a id="custom-buffs-on-level-up"></a>
 ## level_up_buff：升级时附加自定义 Buff / Custom Buffs on Level Up
 
@@ -1073,9 +941,8 @@ dedup by id).
   All 34 valid names are in the Buff::Source table in the DLL source; a bad name logs a warning and
   skips the whole line.
 
-* 本功能与 hero_level_cap 共存：等级函数直接从 Hero 虚表槽取当前函数，不依赖入口字节。
-  This feature coexists with hero_level_cap: the level function is taken from the Hero vtable slot,
-  so it does not depend on the function's entry bytes.
+* 等级函数直接从 Hero 虚表槽取当前函数，不依赖入口字节。
+  The level function is taken from the Hero vtable slot, so it does not depend on the function's entry bytes.
 
 
 ### 五、排错 / Troubleshooting
@@ -1185,8 +1052,8 @@ and showing the matching aura icons.
 * 施加的 buff 用 (buff id 哈希, source=25) 去重，每回合幂等，不会重复叠加。
   Applied buffs are deduplicated by (buff id hash, source=25) and are idempotent per round, no stacking.
 
-* 职业 id 取文件所在目录名（小写比较），与 hero_level_cap 一致。
-  The class id is the file's directory name (case-insensitive), same as hero_level_cap.
+* 职业 id 取文件所在目录名（小写比较）。
+  The class id is the file's directory name (case-insensitive).
 
 
 ### 三、光环图标 / Aura Icons

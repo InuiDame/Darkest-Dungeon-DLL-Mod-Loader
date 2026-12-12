@@ -24,10 +24,10 @@
 - **触发条件**：任何时候在测试目录 `rig.py deploy candidate`（或上面列的方案）后运行。
 - **证据**：
   - 用 DDCore 真实的 `discovery.cpp` 编的 `harness/discovery_probe.exe`，对照 `rig.py deploy candidate` 布置的假游戏目录 `fakeroot/common/DarkestDungeon_Fake`（DLL 是 `build/windows/x64/releasedbg` 里的真文件）：没有 cfg 时候选只有 `DD Mod Lib\DDLua.dll`，`test_combat`、`test_events`、`probe_layout` 都是「跳过（未在 GUI 中启用）」（`harness/disc_nocfg.txt`）；写上三行 `1|<路径>` 后四个都成为候选（`harness/disc_cfg.txt`）。这是自造的目录，但走的是 DDCore 的真实代码。
-  - 测试目录现状：`DDModLoader\cfg` 只有 `DeathBlowCap.cfg`、`ProtectionCap.cfg`、`SpineFix.cfg`（`rig_snapshot/cfg_ls.txt`、`rig_status.txt`）；测试目录 12-05 的真实运行里，新 DDCore 对 `DD Mod Lib` 之外的 DLL 都写了「跳过（未在 GUI 中启用）」（`rig_snapshot/DDCore.log`，那次是 formal 方案，测试插件目录是空的，所以只看到 DDShield、hero_level_cap、BeaconDLL）。
+  - 测试目录现状：`DDModLoader\cfg` 只有 `DeathBlowCap.cfg`、`ProtectionCap.cfg`、`SpineFix.cfg`（`rig_snapshot/cfg_ls.txt`、`rig_status.txt`）；测试目录 12-05 的真实运行里，新 DDCore 对 `DD Mod Lib` 之外的 DLL 都写了「跳过（未在 GUI 中启用）」（`rig_snapshot/DDCore.log`，那次是 formal 方案，测试插件目录是空的，所以只看到 DDShield、BeaconDLL）。
   - `rig.py` 里没有任何写 `DDModLoader.cfg` 的代码（`rig_snapshot/rig_cfg_grep.txt`）。
   - 缺插件日志时检查工具的输出：`cc_noplug.txt`（`build/rig_logs/u1fe-candidate` 的副本删掉三份插件日志；这份旧证据本身的清单哈希已经过期，只用来看工具怎么报）。
-- **修法**：`rig.py deploy` 按方案生成一份受管的 `DDModLoader\cfg\DDModLoader.cfg`（记进 `managed`，换方案时删），对方案里每个 `DD Mod Lib` 之外的 DLL 写 `1|<测试目录>\mods\<目录>\<名字>.dll`，对测试目录里其余 DLL（`DDShield.dll`、`hero_level_cap.dll`、`BeaconDLL.dll` 等）显式写 `0|…`，让「哪些第三方 DLL 在跑」由方案决定而不是靠缺省；`rig.py status` 列出这份 cfg 启用了什么；`candidate_check.py` 在 `test_events.log`、`probe_layout.log` 缺失或 DDCore.log 里没有「插件 … 加载成功」时报运行层面的问题；`11-candidate-scenario.md` 的准备步骤加一条核对插件加载成功。DDCore 跳过新协议插件那一行可以提到 WARN。改完在测试目录跑一次 `deploy candidate` + `run --candidate --assume-unknown --seconds 90`，确认三份插件日志都有记录。
+- **修法**：`rig.py deploy` 按方案生成一份受管的 `DDModLoader\cfg\DDModLoader.cfg`（记进 `managed`，换方案时删），对方案里每个 `DD Mod Lib` 之外的 DLL 写 `1|<测试目录>\mods\<目录>\<名字>.dll`，对测试目录里其余 DLL（`DDShield.dll`、`BeaconDLL.dll` 等）显式写 `0|…`，让「哪些第三方 DLL 在跑」由方案决定而不是靠缺省；`rig.py status` 列出这份 cfg 启用了什么；`candidate_check.py` 在 `test_events.log`、`probe_layout.log` 缺失或 DDCore.log 里没有「插件 … 加载成功」时报运行层面的问题；`11-candidate-scenario.md` 的准备步骤加一条核对插件加载成功。DDCore 跳过新协议插件那一行可以提到 WARN。改完在测试目录跑一次 `deploy candidate` + `run --candidate --assume-unknown --seconds 90`，确认三份插件日志都有记录。
 
 ---
 
@@ -92,7 +92,7 @@
 
 - 测试目录 `mods\DDShield\DDShield.dll` 还在（`UNINSTALLED_MODS` 只在真实安装有这个目录时才删），以前没列出就默认加载，ADR 0036 记过它改掉 `InstRuleHash` 依据、让 Buff::Instance 整组停用的竞争。现在因为测试目录没有 cfg 而被跳过（`rig_snapshot/DDModLoader.log`），对自检证据是好事，但这是缺省带来的，B1 的修法（受管 cfg 显式写 `0|…DDShield.dll`）应当把它固定下来。
 - 测试目录 `DD Mod Lib` 里的 `SpineFix`、`DarkestCrashFix`、`FmodCrashFix`、`buff_icon`、`DeathBlowCapMod`、`ProtectionCapMod`、`MinHook` 每次运行（包括候选运行、自检）都强制加载，这和这三个提交无关。按 `hooks.md` 记录的补丁点在 exe 副本上照样改字节（`mut/third_party_forced.exe`：入口写跳转、立即数按表改），`verify` 仍然全部通过（`verify_third_party.txt`），说明这些静态补丁点不在清单的特征码和依据上，不会让 DDCore 的核对不成立。没有覆盖它们运行时另外装、`hooks.md` 没登记的 hook。
-- 真实安装的 `DD Mod Lib` 比测试目录多 6 个 DLL（`custom_type_effects`、`dd_immune`、`hero_aura`、`hero_level_cap`、`level_up_buff`、`scroll_wheel`）；测试目录的 `DD Mod Lib` 是创建时复制的，之后不跟着更新，所以测试目录里的「全部组成立」不代表真实安装里也成立。
+- 真实安装的 `DD Mod Lib` 比测试目录多 5 个 DLL（`custom_type_effects`、`dd_immune`、`hero_aura`、`level_up_buff`、`scroll_wheel`）；测试目录的 `DD Mod Lib` 是创建时复制的，之后不跟着更新，所以测试目录里的「全部组成立」不代表真实安装里也成立。
 
 ### N4. 真实安装的 `dbghelp.dll` 已经换成新加载器，`rig.py` 的真实安装保护从此一直报警
 

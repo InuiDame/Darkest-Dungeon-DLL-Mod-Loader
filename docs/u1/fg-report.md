@@ -23,7 +23,7 @@
 - 证据：
   - 单元测试「加载器」一节的 `TestDiscoveryCfg`：用 DDCore 真实的 `discovery.cpp` 和构建目录里真的 `test_events.dll`，验证 cfg 里写 1 的加载、写 0 的（DDShield）和没列出的不加载、`DD Mod Lib` 强制加载。
   - 子代理用审核 D 的 `discovery_probe.exe` 逐例对照，结果一致。
-  - 游戏里 `u1fg-candidate` 的三个测试插件都「加载成功」；DDShield、hero_level_cap、BeaconDLL 是「跳过（配置已禁用）」。
+  - 游戏里 `u1fg-candidate` 的三个测试插件都「加载成功」；DDShield、BeaconDLL 是「跳过（配置已禁用）」。
 - 方案表见第 2 节。
 
 **D2-S2 存档备份：已修。**
@@ -189,7 +189,7 @@
 
 所有方案的 `DD Mod Lib` 都强制加载这些 DLL：buff_icon、DarkestCrashFix、DeathBlowCapMod、FmodCrashFix、MinHook.x64、ProtectionCapMod、SpineFix。
 
-所有方案都显式禁用这三个：`mods\Arena  Bosses\scripts\BeaconDLL.dll`、`mods\DDShield\DDShield.dll`、`mods\HeroLevelCap\hero_level_cap.dll`。
+所有方案都显式禁用这两个：`mods\Arena  Bosses\scripts\BeaconDLL.dll`、`mods\DDShield\DDShield.dll`。
 
 创意工坊的 25 个 DLL 都在排除名单里（fmod、sdl2、steam_api 等），不扫描。
 
