@@ -84,7 +84,7 @@
   - `Installer`：Inno Setup 打包脚本。 
  
 ## 开源协议  
-本项目基于 MIT License 协议开源。你可以自由修改、分发，但请保留原作者信息。
+本项目基于 GNU General Public License v3.0（GPL-3.0）协议开源，版权所有 (C) 2026 InuiDame。你可以自由修改、分发，但分发时必须保留版权声明并附带完整的 GPL-3.0 授权文本（见仓库根目录 `LICENSE`）。本项目不提供任何担保。
 
 ---
 
@@ -139,7 +139,7 @@ In addition, the program has not purchased a digital signature certificate, so i
   - `Installer`: the Inno Setup packaging script.
 
 ## License
-This project is open source under the MIT License. You are free to modify and redistribute it, but please retain the original author's information.
+This project is open source under the GNU General Public License v3.0 (GPL-3.0), Copyright (C) 2026 InuiDame. You are free to modify and redistribute it, but every redistribution must keep the copyright notice and include the full GPL-3.0 license text (see `LICENSE` at the repository root). This project comes with absolutely no warranty.
 
 ---
 

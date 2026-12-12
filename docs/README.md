@@ -28,7 +28,7 @@
 | ADR | 决策 |
 | --- | --- |
 | [0001](adr/0001-repo-is-loader-workspace.md) | 本目录就是加载器仓库的工作区 |
-| [0002](adr/0002-mit-license.md) | 使用 MIT 协议，不分发 Spine 运行时 |
+| [0002](adr/0002-gpl-3-license.md) | 使用 GPL-3.0 协议，不分发 Spine 运行时 |
 | [0003](adr/0003-thin-proxy-core-layering.md) | 代理保持精简，功能放在 DDCore，DDLua 只走 SDK |
 | [0004](adr/0004-early-load-before-createappsystems.md) | 新协议插件在 CreateAppSystems 之前加载，旧式 DLL 不变 |
 | [0005](adr/0005-c-abi-service-tables.md) | Native ABI 是纯 C 的服务表 |
