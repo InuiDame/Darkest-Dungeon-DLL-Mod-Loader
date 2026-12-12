@@ -19,6 +19,11 @@
 #include "../../core/src/events/system.h"
 #include "../../core/src/game/actors.h"
 #include "../../core/src/game/layout_check.h"
+#include "../../core/src/plugin/discovery.h"
+#include "../../loader/near_alloc.h"
+#include "../../loader/seh_capture.h"
+#include "../../loader/version_check.h"
+#include "../../loader/version_gate.h"
 #include "../../core/src/game/phase_tracker.h"
 #include "../../core/src/hook/engine.h"
 #include "../../core/src/hook/prologue.h"
@@ -34,6 +39,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -2285,6 +2292,14 @@ static void TestEffectText()
     CHECK(ExtractEffectNames("effect: .name a .target target .summon_monsters \"x\r\n", &names, &why));  // 没闭合但不是最后一个字符
     CHECK(ExtractEffectNames("effect: .name a .target target .buff_ids \"x\" # \xE4\xB8\xAD\n", &names, &why));  // 列表后面的中文注释：块不以引号结尾
     CHECK(!ExtractEffectNames("effect: .name a .buff_ids \xE4\xB8\xAD\"", &names, &why) && why.find("区域设置") != std::string::npos);
+    // U1 第四轮修复续 FI：不依赖游戏读的项数（原来的 EffectList*），从键一直走到块尾。第 5、第 9 项从块尾的引号开始也拒绝
+    // （游戏现在只读 4、8 项，项数变大时就会崩）；成对的引号走到块尾照样接受
+    CHECK(!ExtractEffectNames("effect: .name a .target target .kill_enemy_types a b c d \"", &names, &why) &&
+          why.find(".kill_enemy_types") != std::string::npos);
+    CHECK(!ExtractEffectNames("effect: .name a .target target .buff_ids a b c d e f g h \"", &names, &why) &&
+          why.find(".buff_ids") != std::string::npos);
+    CHECK(ExtractEffectNames("effect: .name a .target target .buff_ids a b c d e f g h i j \"k\" .chance 1 .stress \"x\"", &names, &why) &&
+          names.size() == 1);
 
     // 其他会让解析器出问题的文本
     CHECK(!ExtractEffectNames("::effect: .name a", &names, &why) && why.find("死循环") != std::string::npos);
@@ -3824,6 +3839,338 @@ static void TestDiagText()
     CHECK(_wremove(x86.c_str()) == 0);
 }
 
+// ---------------------------------------------------------------- 加载器（U1 第四轮修复 FG，审核 D 的 D3-S1、S2、S3、N1、N5、D2-N4）
+// 走真实的代码：SEH 的过滤函数（seh_capture.h）、版本号跳板页（version_gate.h）、版本号的清单核对（version_check.h，用真实的
+// Darkest.exe 和改过字节的副本）、DDCore 的插件发现按 DDModLoader.cfg 判定（discovery.cpp）、game::Resolve 按 UsableSignatures 给地址
+namespace loadertest {
+
+const wchar_t* const kSteamExe = L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon\\_windows\\win64\\Darkest.exe";
+const wchar_t* const kNoSteamExe = L"D:\\Program Files (x86)\\Steam\\steamapps\\common\\DarkestDungeon\\_windowsnosteam\\win64\\Darkest.exe";
+
+bool FileExists(const std::wstring& path)
+{
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// ---- SEH：处理块里先调用别的函数（像写日志那样把栈用掉），过滤时复制下来的值不受影响（D3-S3）
+dd_loader::CapturedException g_captured;
+
+__declspec(noinline) void UseStack()
+{
+    volatile unsigned char buffer[8192];
+    for (std::size_t i = 0; i < sizeof(buffer); ++i) {
+        buffer[i] = 0xA5;
+    }
+}
+
+__declspec(noinline) bool FaultAndCapture(volatile int* target)
+{
+    __try {
+        *target = 1;
+        return false;
+    } __except (dd_loader::CaptureException(GetExceptionInformation(), &g_captured)) {
+        UseStack();
+        return true;
+    }
+}
+
+void TestSehCapture()
+{
+    CHECK(FaultAndCapture(reinterpret_cast<volatile int*>(static_cast<std::uintptr_t>(0x10))));
+    CHECK(g_captured.valid);
+    CHECK(g_captured.code == EXCEPTION_ACCESS_VIOLATION);
+    HMODULE owner = nullptr;
+    CHECK(g_captured.address != nullptr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        static_cast<LPCWSTR>(g_captured.address), &owner) && owner == GetModuleHandleW(nullptr));
+    CHECK(g_captured.infoCount == 2 && g_captured.info[0] == 1 && g_captured.info[1] == 0x10);  // 写、地址 0x10
+    CHECK(g_captured.thread == GetCurrentThreadId());
+    dd_loader::CapturedException none;
+    none.valid = true;
+    CHECK(dd_loader::CaptureException(nullptr, &none) == EXCEPTION_EXECUTE_HANDLER && !none.valid && none.code == 0);
+}
+
+// ---- 跳板页：gate 进原函数时 rsp % 16 和直接调用一样是 8（D3-S2）；rel32 超出范围时不写（D3-N1）
+using RspFn = std::uintptr_t (*)();
+std::uintptr_t DetourStub() { return 0xD7; }
+
+void TestVersionGate()
+{
+    auto* code = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    CHECK(code != nullptr);
+    if (!code) {
+        return;
+    }
+    const std::uint8_t returnRsp[] = { 0x48, 0x89, 0xE0, 0xC3 };  // mov rax, rsp; ret：返回自己入口时的 rsp
+    std::memcpy(code, returnRsp, sizeof(returnRsp));
+    // 原来的 gate（call 原函数; ret）放在同一页 +0x100，对照用
+    code[0x100] = 0xE8;
+    const std::int32_t back = -static_cast<std::int32_t>(0x105);
+    std::memcpy(code + 0x101, &back, 4);
+    code[0x105] = 0xC3;
+    FlushInstructionCache(GetCurrentProcess(), code, 0x1000);
+    const std::uintptr_t direct = reinterpret_cast<RspFn>(code)();
+    const std::uintptr_t oldGate = reinterpret_cast<RspFn>(code + 0x100)();
+    CHECK(direct % 16 == 8);
+    CHECK(oldGate % 16 == 0);  // 审核 D 的 D3-S2：差 8 字节
+
+    auto* page = dd_loader::AllocNear(reinterpret_cast<std::uintptr_t>(code), 0x1000);
+    CHECK(page != nullptr);
+    if (page) {
+        CHECK(dd_loader::WriteVersionPage(page, reinterpret_cast<void*>(&DetourStub), code));
+        FlushInstructionCache(GetCurrentProcess(), page, dd_loader::kVersionPageBytes);
+        const std::uintptr_t viaGate = reinterpret_cast<RspFn>(dd_loader::VersionGate(page))();
+        CHECK(viaGate % 16 == 8);
+        CHECK(viaGate == direct);
+        CHECK(reinterpret_cast<RspFn>(page)() == 0xD7);  // page+0 经 FF 25 间接跳到 detour
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+    VirtualFree(code, 0, MEM_RELEASE);
+
+    std::int32_t rel = 0;
+    std::uint8_t local[0x40] = {};
+    CHECK(dd_loader::Rel32(local, local + 0x100, &rel) && rel == 0x100);
+    CHECK(dd_loader::Rel32(local + 0x100, local, &rel) && rel == -0x100);
+    CHECK(!dd_loader::Rel32(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10000)),
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x7FFF00000000ull)), &rel));
+    CHECK(!dd_loader::WriteVersionPage(local, reinterpret_cast<void*>(&DetourStub),
+        reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(local) + 0x100000000ull)));
+    bool untouched = true;
+    for (const auto b : local) {
+        untouched = untouched && b == 0;
+    }
+    CHECK(untouched);  // 不成立时什么都不写
+}
+
+// ---- 版本号的清单核对：两个已知版本上找到 Steam 416DBB / 离线 4065F1，改过字节的副本一律拒绝（D3-S1，审核 D 的 v_frame、v_string）
+bool MapExe(const std::wstring& path, std::vector<std::uint8_t>* mem)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return false;
+    }
+    const std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (raw.size() < sizeof(IMAGE_DOS_HEADER)) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(raw.data());
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(raw.data() + dos->e_lfanew);
+    const std::size_t size = nt->OptionalHeader.SizeOfImage;
+    mem->assign(size, 0);
+    std::memcpy(mem->data(), raw.data(), (std::min)(static_cast<std::size_t>(nt->OptionalHeader.SizeOfHeaders), raw.size()));
+    const auto* section = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        if (section->PointerToRawData >= raw.size() || section->VirtualAddress >= size) {
+            continue;
+        }
+        std::size_t count = (std::min)(static_cast<std::size_t>(section->SizeOfRawData), raw.size() - section->PointerToRawData);
+        count = (std::min)(count, size - section->VirtualAddress);
+        std::memcpy(mem->data() + section->VirtualAddress, raw.data() + section->PointerToRawData, count);
+    }
+    return true;
+}
+
+bool Locate(const std::vector<std::uint8_t>& mem, dd_loader::VersionSite* site, std::string* why)
+{
+    namespace chk = ddc::game::check;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(mem.data() + reinterpret_cast<const IMAGE_DOS_HEADER*>(mem.data())->e_lfanew);
+    chk::ImageView view;
+    std::string error;
+    if (!chk::DescribeImage(mem.data(), nt->OptionalHeader.ImageBase, &view, &error)) {
+        *why = error;
+        return false;
+    }
+    return dd_loader::LocateBuildNumberCall(view, site, why);
+}
+
+void TestVersionLocate()
+{
+    struct Known {
+        const wchar_t* path;
+        std::uint32_t call;
+        std::uint32_t target;
+    };
+    for (const Known& known : { Known{ kSteamExe, 0x416DBB, 0x444CB0 }, Known{ kNoSteamExe, 0x4065F1, 0x432E90 } }) {
+        std::vector<std::uint8_t> mem;
+        if (!FileExists(known.path) || !MapExe(known.path, &mem)) {
+            std::printf("  （跳过：没有 %ls）\n", known.path);
+            continue;
+        }
+        dd_loader::VersionSite site;
+        std::string why;
+        CHECK(Locate(mem, &site, &why));
+        CHECK(site.callRva == known.call && site.targetRva == known.target);
+        if (site.callRva != known.call) {
+            std::printf("  %s\n", why.c_str());
+            continue;
+        }
+        const std::uint32_t hit = site.callRva - static_cast<std::uint32_t>(ddc::game::layout::kBuildNumberCallOffset);
+        const auto rejects = [&](const char* what, auto&& mutate) {
+            std::vector<std::uint8_t> copy = mem;
+            mutate(copy);
+            dd_loader::VersionSite other;
+            std::string reason;
+            const bool found = Locate(copy, &other, &reason);
+            CHECK(!found);
+            if (found) {
+                std::printf("  变异 %s 没有被拒绝\n", what);
+            }
+        };
+        // v_frame：缓冲从 rbp+1C0h 挪到 rbp+1C8h（栈帧重排），特征码不再命中
+        rejects("v_frame", [&](std::vector<std::uint8_t>& m) { m[hit + 35] = 0xC8; });
+        // v_string：第一条 lea 改指别的字符串（这一行换了本地化键），同一性依据不成立
+        rejects("v_string", [&](std::vector<std::uint8_t>& m) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, &m[hit + 3], 4);
+            disp += 0x28;
+            std::memcpy(&m[hit + 3], &disp, 4);
+        });
+        // 这条 call 改调别的函数：BuildNumberCallOffset 的依据（REL32 的目标是格式化函数）不成立
+        rejects("call_target", [&](std::vector<std::uint8_t>& m) {
+            std::int32_t rel = 0;
+            std::memcpy(&rel, &m[site.callRva + 1], 4);
+            rel -= 0x40;
+            std::memcpy(&m[site.callRva + 1], &rel, 4);
+        });
+        // 容量从 0x100 改成 0x80：BuildNumberBufferSize 的依据不成立
+        rejects("buffer_size", [&](std::vector<std::uint8_t>& m) { m[hit + 29] = 0x00; m[hit + 28] = 0x80; });
+        // 格式化函数的入口变了（sub rsp,38h 改成 48h）：特征码 BuildNumberFormat 不命中
+        rejects("format_entry", [&](std::vector<std::uint8_t>& m) { m[site.targetRva + 13] = 0x48; });
+    }
+}
+
+// ---- DDCore 的插件发现按 DDModLoader.cfg：写 1 的加载，写 0 的（DDShield）和没列出的不加载，DD Mod Lib 强制（D3-B1、D3-N5）
+bool CopyTo(const std::wstring& from, const std::wstring& to)
+{
+    return CopyFileW(from.c_str(), to.c_str(), FALSE) != 0;
+}
+
+void TestDiscoveryCfg()
+{
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring dir = self;
+    dir.resize(dir.find_last_of(L"\\/"));
+    const std::wstring plugin = dir + L"\\test_events.dll";  // 新协议插件（构建目录里的真文件）
+    if (!FileExists(plugin)) {
+        std::printf("  （跳过：构建目录里没有 test_events.dll，先 xmake build test_events）\n");
+        return;
+    }
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring top = std::wstring(temp) + L"dd_discovery_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring root = top + L"\\steamapps\\common\\DarkestDungeon_Test";
+    for (const wchar_t* sub : { L"", L"\\steamapps", L"\\steamapps\\common", L"\\steamapps\\common\\DarkestDungeon_Test" }) {
+        CreateDirectoryW((top + sub).c_str(), nullptr);
+    }
+    for (const wchar_t* sub : { L"\\mods", L"\\mods\\DD Mod Lib", L"\\mods\\DDEventsTest", L"\\mods\\DDShield", L"\\mods\\Other",
+             L"\\DDModLoader", L"\\DDModLoader\\cfg" }) {
+        CreateDirectoryW((root + sub).c_str(), nullptr);
+    }
+    const std::wstring forced = root + L"\\mods\\DD Mod Lib\\lib_plugin.dll";
+    const std::wstring enabled = root + L"\\mods\\DDEventsTest\\test_events.dll";
+    const std::wstring disabled = root + L"\\mods\\DDShield\\DDShield.dll";
+    const std::wstring unlisted = root + L"\\mods\\Other\\other_plugin.dll";
+    CHECK(CopyTo(plugin, forced) && CopyTo(plugin, enabled) && CopyTo(plugin, disabled) && CopyTo(plugin, unlisted));
+    {
+        FILE* file = nullptr;
+        CHECK(_wfopen_s(&file, (root + L"\\DDModLoader\\cfg\\DDModLoader.cfg").c_str(), L"w, ccs=UTF-8") == 0);
+        if (file) {
+            fwprintf(file, L"1|%ls\n0|%ls\n", enabled.c_str(), disabled.c_str());
+            fclose(file);
+        }
+    }
+    const ddc::DiscoveryResult result = ddc::DiscoverPlugins(root);
+    const auto has = [&](const std::wstring& path, bool forcedFlag) {
+        return std::any_of(result.candidates.begin(), result.candidates.end(),
+            [&](const ddc::PluginCandidate& c) { return _wcsicmp(c.path.c_str(), path.c_str()) == 0 && c.forced == forcedFlag; });
+    };
+    const auto noted = [&](const wchar_t* reason, const std::wstring& path) {
+        return std::any_of(result.notes.begin(), result.notes.end(), [&](const std::wstring& n) {
+            return n.find(reason) != std::wstring::npos && n.find(path) != std::wstring::npos;
+        });
+    };
+    CHECK(result.candidates.size() == 2);
+    CHECK(has(forced, true));
+    CHECK(has(enabled, false));
+    CHECK(!has(disabled, false) && noted(L"配置已禁用", disabled));
+    CHECK(!has(unlisted, false) && noted(L"未在 GUI 中启用", unlisted));
+    for (const auto& path : { forced, enabled, disabled, unlisted }) {
+        DeleteFileW(path.c_str());
+    }
+    DeleteFileW((root + L"\\DDModLoader\\cfg\\DDModLoader.cfg").c_str());
+    for (const wchar_t* sub : { L"\\DDModLoader\\cfg", L"\\DDModLoader", L"\\mods\\Other", L"\\mods\\DDShield", L"\\mods\\DDEventsTest",
+             L"\\mods\\DD Mod Lib", L"\\mods" }) {
+        RemoveDirectoryW((root + sub).c_str());
+    }
+    for (const wchar_t* sub : { L"\\steamapps\\common\\DarkestDungeon_Test", L"\\steamapps\\common", L"\\steamapps", L"" }) {
+        RemoveDirectoryW((top + sub).c_str());
+    }
+}
+
+// ---- game::Resolve 按 UsableSignatures 给地址（D2-N4）：把真实 exe 当映像载入（不运行），改坏 HeroVtable 的同一性依据，
+// Resolve 不给 heroVtable 的地址，其余成立的照给
+void TestResolveUsable()
+{
+    namespace game = ddc::game;
+    namespace chk = ddc::game::check;
+    if (!FileExists(kSteamExe)) {
+        std::printf("  （跳过：没有 %ls）\n", kSteamExe);
+        return;
+    }
+    HMODULE exe = LoadLibraryExW(kSteamExe, nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    CHECK(exe != nullptr);
+    if (!exe) {
+        return;
+    }
+    {
+        game::Addresses out;
+        game::ResolveReport report;
+        CHECK(game::Resolve(exe, out, report));
+        const auto uses = chk::UsableSignatures(report.check, report.sigs);
+        const int hero = chk::FindSig("HeroVtable");
+        CHECK(hero >= 0 && uses[static_cast<std::size_t>(hero)].usable);
+        CHECK(out.heroVtable == reinterpret_cast<void* const*>(reinterpret_cast<std::uint8_t*>(exe) + report.sigs[static_cast<std::size_t>(hero)].resolved));
+        CHECK(out.monsterVtable != nullptr && out.eventManager != nullptr);
+    }
+    // HeroVtable 槽位 3（AsHero）的 mov rax,rcx 改成 xor eax,eax：同一性依据不成立
+    {
+        game::Addresses before;
+        game::ResolveReport first;
+        game::Resolve(exe, before, first);
+        const int hero = chk::FindSig("HeroVtable");
+        auto* const* table = reinterpret_cast<std::uint8_t* const*>(reinterpret_cast<std::uint8_t*>(exe) + first.sigs[static_cast<std::size_t>(hero)].resolved);
+        std::uint8_t* slot3 = table[3];
+        DWORD old = 0;
+        CHECK(VirtualProtect(slot3, 4, PAGE_EXECUTE_READWRITE, &old));
+        const std::uint8_t saved[4] = { slot3[0], slot3[1], slot3[2], slot3[3] };
+        const std::uint8_t xorRet[4] = { 0x33, 0xC0, 0xC3, 0xCC };
+        std::memcpy(slot3, xorRet, 4);
+        game::Addresses out;
+        game::ResolveReport report;
+        game::Resolve(exe, out, report);
+        const auto uses = chk::UsableSignatures(report.check, report.sigs);
+        CHECK(!uses[static_cast<std::size_t>(hero)].usable && uses[static_cast<std::size_t>(hero)].withheld);
+        CHECK(out.heroVtable == nullptr);   // 扣下的特征码不给地址
+        CHECK(out.eventManager != nullptr); // 不相干的照给
+        std::memcpy(slot3, saved, 4);
+        DWORD restored = 0;
+        VirtualProtect(slot3, 4, old, &restored);
+    }
+    FreeLibrary(exe);
+}
+
+void Run()
+{
+    TestSehCapture();
+    TestVersionGate();
+    TestVersionLocate();
+    TestDiscoveryCfg();
+    TestResolveUsable();
+}
+
+}  // namespace loadertest
+
 int main(int argc, char** argv)
 {
     SetConsoleOutputCP(CP_UTF8);
@@ -3861,6 +4208,8 @@ int main(int argc, char** argv)
     persisttest::Run();
     std::printf("== 布局核对\n");
     layoutchecktest::Run();
+    std::printf("== 加载器（SEH、版本号跳板和清单核对、插件发现的 cfg、Resolve）\n");
+    loadertest::Run();
 
     std::printf("\n%d 项检查，失败 %d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -12,9 +12,18 @@
 --scope 选这次运行到过的场合（主菜单、城镇、地牢、战斗；full 是全部）：覆盖表里在这些场合能触发、而且不只有弱检查的项都要通过。
 只有弱检查（看得到调用返回、内存可读，分不出错值）的项单列，要另用反汇编复核或人工声明；不能用运行记录确认的项也单列。
 
+U1 第四轮修复 FH（审核 D）：
+- 强度按区分力重新标过（records.py 的 COVERAGE，ADR 0035「证据的强度」）：范围检查、字符串以 0 结尾、原型项的运行检查都是 weak，
+  不算要通过的项；带 also 的检查要同一次运行里那些项也通过才算（例如 InstStat 要 6 张 sub_type 表对得上）。
+- 测试插件（test_events、probe_layout、test_combat）没有加载、没有日志、和 DDCore 不是同一份清单构建的时候，直接报出原因（哪个插件、
+  DDCore.log 里怎么说、去看测试目录的 DDModLoader\\cfg\\DDModLoader.cfg），退出码 3，不只给一串 MISS（D2-B1、D3-B1）。
+- 插件写的记录要带 plugin_manifest_sha256，等于记录的清单哈希（D2-N2）。
+- --self-check 另做覆盖表和源码的双向核对：源码里每一处写记录的（项、检查名）都在覆盖表里，覆盖表里每一条都有源码写它（D2-B1）。
+
 退出码：0 范围内的项全部通过；1 有项不通过；2 范围内有项没有记录；3 日志本身有问题（不是候选运行、记录的运行标识或清单哈希不对、
-格式坏了），这时其余结论不可信。
+格式坏了、测试插件没有加载），这时其余结论不可信。
 """
+import re
 import argparse
 import json
 import random
@@ -33,7 +42,8 @@ from ddupdate import records  # noqa: E402
 SCENE_ORDER = ("menu", "town", "dungeon", "battle")
 SCOPES = {"menu": 1, "town": 2, "dungeon": 3, "battle": 4, "full": 4}
 SCENE_TEXT = {"menu": "主菜单", "town": "城镇", "dungeon": "地牢", "battle": "战斗", "any": "任意"}
-EMITTERS = {  # 来源 -> 写这些记录的源文件（--self-check 核对检查名都在里面）
+PLUGINS = ("test_events", "probe_layout", "test_combat")  # 候选方案部署的测试插件（rig.py 的 candidate 方案）
+EMITTERS = {  # 来源 -> 写这些记录的源文件（--self-check 双向核对）
     "DDCore": ["core/src/core.cpp", "core/src/events/system.cpp", "core/src/combat/combat.cpp", "core/src/persist/persist.cpp",
                "core/src/game/actors.cpp"],
     "test_events": ["tests/plugins/test_events.cpp"],
@@ -52,15 +62,61 @@ def load_manifest(tree=None):
     return m, values, records.manifest_sha256(sig_file, layout_file)
 
 
+def effective_scene(c):
+    """一条检查最早在哪个场合能算数：它自己的场合，和 also 里每一项最早能通过的场合，取最晚的（U1 第四轮修复 FH）。"""
+    index = SCENE_ORDER.index(c.scene)
+    for a in c.also:
+        own = [SCENE_ORDER.index(o.scene) for o in records.COVERAGE if o.item == a and o.strength != "weak" and o.scene in SCENE_ORDER]
+        index = max(index, min(own) if own else len(SCENE_ORDER) - 1)
+    return SCENE_ORDER[index]
+
+
 def expected_items(scope, allow_weak):
-    """范围内要通过的项：至少有一个检查在这些场合能触发，并且（不接受弱检查时）这个检查不是 weak。返回 {项: [检查]}。"""
+    """范围内要通过的项：至少有一个检查在这些场合能触发（带 also 的检查按 effective_scene），并且（不接受弱检查时）这个检查不是 weak。
+    返回 {项: [检查]}。"""
     limit = SCOPES[scope]
     out = {}
     for c in records.COVERAGE:
         if c.item in records.NOT_CHECKABLE or c.scene == "any" or c in records.RUNTIME_EXTRA:
             continue
-        if SCENE_ORDER.index(c.scene) < limit and (allow_weak or c.strength != "weak"):
+        if SCENE_ORDER.index(effective_scene(c)) < limit and (allow_weak or c.strength != "weak"):
             out.setdefault(c.item, []).append(c)
+    return out
+
+
+def expected_derived(scope):
+    """范围内要推出的项（DERIVED）：成员的检查都在这些场合能触发时才要求。"""
+    limit = SCOPES[scope]
+    out = []
+    for iid, prefixes in records.DERIVED.items():
+        scenes = {c.scene for c in records.COVERAGE if any(c.item.startswith(p) for p in prefixes.split()) and c.item not in records.NOT_CHECKABLE}
+        if scenes and all(s in SCENE_ORDER and SCENE_ORDER.index(s) < limit for s in scenes):
+            out.append(iid)
+    return out
+
+
+def plugin_problems(folder):
+    """测试插件有没有加载（U1 第四轮修复 FH，审核 D 的 D3-B1：DLL 默认不加载，rig.py 不写 DDModLoader.cfg 时三个测试插件都被跳过，
+    检查工具原来只报一串 MISS）。按 DDCore.log 里「插件 <名字> 加载成功」和提到 <名字>.dll 的行判断，返回问题列表。"""
+    core = Path(folder) / records.SOURCES["DDCore"]
+    if not core.is_file():
+        return []
+    lines = records.read_lines(core)
+    out = []
+    cfg = "看测试目录的 DDModLoader\\cfg\\DDModLoader.cfg（rig.py deploy candidate 会写，rig.py status 列出每个 DLL 会不会加载）"
+    for name in PLUGINS:
+        if any(f"插件 {name} 加载成功" in ln for ln in lines):
+            log = Path(folder) / f"{name}.log"
+            if name in records.SOURCES and log.is_file():
+                text = log.read_text(encoding="utf-8-sig", errors="replace")
+                if "清单哈希" in text and "不写核对记录" in text:
+                    out.append(f"插件 {name} 加载了，但它编进去的清单哈希和 DDCore 的不同，没写记录（{log.name}）：用同一份清单重新构建测试插件")
+            elif name in records.SOURCES:
+                out.append(f"插件 {name} 加载成功，但目录里没有 {name}.log（rig.py save-log 没存到？）")
+            continue
+        said = [ln for ln in lines if f"\\{name}.dll" in ln or f"插件 {name} " in ln]
+        why = "；".join(re.sub(r"^\[[^\]]*\] \[[A-Z]+\] ", "", ln)[:160] for ln in said[:2]) or f"DDCore.log 里没有提到 {name}.dll（方案里没有部署它？）"
+        out.append(f"测试插件 {name} 没有加载（{why}）；{cfg}")
     return out
 
 
@@ -69,6 +125,7 @@ def evaluate(folder, scope="full", tree=None, exe=None, allow_weak=False):
     m, values, manifest_hash = load_manifest(tree)
     run = records.parse_dir(folder)
     good, bad, problems = records.validate(run, values, manifest_hash, exe)
+    problems = list(problems) + plugin_problems(folder)
     per_item = records.verdicts(good, allow_weak)
     want = expected_items(scope, allow_weak)
     report = {"folder": str(folder), "scope": scope, "run_id": run.run_id, "exe_sha1": run.exe_sha1, "candidate_label": run.candidate_label,
@@ -81,11 +138,11 @@ def evaluate(folder, scope="full", tree=None, exe=None, allow_weak=False):
         e = per_item.get(iid)
         status = e["status"] if e else "missing"
         report["items"][iid] = {
-            "status": status, "expected": iid in want, "none": iid in none_items,
+            "status": status, "expected": iid in want, "none": iid in none_items, "also": (e or {}).get("also", []),
             "pass": [{"source": r.source, "check": r.check, "scene": r.scene, "observed": r.observed} for r in (e or {}).get("pass", [])[:3]],
             "fail": [{"source": r.source, "check": r.check, "scene": r.scene, "observed": r.observed} for r in (e or {}).get("fail", [])[:3]],
         }
-    # 覆盖表里只有弱检查的项（看得到调用返回、内存可读，分不出错值）：要另用反汇编复核或人工声明
+    # 覆盖表里只有弱检查的项（看得到调用返回、内存可读、范围检查，分不出错值）：要另用反汇编复核、原型检查或人工声明
     by_item = records.coverage_by_item()
     report["weak_only"] = sorted(i for i, cs in by_item.items() if i in none_items and all(c.strength == "weak" for c in cs))
     for iid in records.DERIVED:
@@ -93,6 +150,14 @@ def evaluate(folder, scope="full", tree=None, exe=None, allow_weak=False):
         report["derived"][iid] = {"status": status, "missing": sorted(k for k, v in members.items() if v not in ("pass", "weak_only"))[:12]}
     failed = sorted(i for i, e in report["items"].items() if e["status"] == "fail")
     missing = sorted(i for i in want if report["items"].get(i, {}).get("status") != "pass" and i not in failed)
+    for iid in expected_derived(scope):
+        status = report["derived"][iid]["status"]
+        if status == "fail":
+            failed.append(iid)
+        elif status != "pass":
+            missing.append(iid)
+        if iid in report["items"]:
+            report["items"][iid].update(expected=True, status=status)
     report["failed"], report["missing"] = failed, missing
     if problems or bad:
         code = 3
@@ -126,11 +191,14 @@ def print_report(report, out=sys.stdout):
     for iid in report["missing"]:
         how = [c for c in records.COVERAGE if c.item == iid and c.strength != "weak"]
         scenes = "、".join(sorted({SCENE_TEXT[c.scene] for c in how}, key=lambda s: list(SCENE_TEXT.values()).index(s)))
+        if items.get(iid, {}).get("status") == "needs_also":
+            w(f"  MISS {iid:<40} 通过了，但要同一次运行里 {', '.join(items[iid]['also'])} 也通过才算\n")
+            continue
         w(f"  MISS {iid:<40} 没有通过的记录（{scenes}：{how[0].source}/{how[0].check}）\n" if how else f"  MISS {iid}\n")
     for iid, d in report["derived"].items():
         w(f"  推出 {iid:<40} {d['status']}" + (f"（还没通过的：{', '.join(d['missing'])}…）" if d["missing"] else "") + "\n")
     if report["weak_only"]:
-        w(f"  只有弱检查的项（要另用反汇编复核或人工声明）：{', '.join(report['weak_only'])}\n")
+        w(f"  只有弱检查的项（要另用反汇编复核、原型检查或人工声明）：{', '.join(report['weak_only'])}\n")
     w(f"  不能用运行记录确认的项：{', '.join(report['not_checkable'])}\n")
     code = report["exit_code"]
     w(f"结论：{['范围内的项全部通过', '有项不通过', '范围内有项没有记录', '日志本身有问题'][code]}（退出码 {code}）\n")
@@ -145,7 +213,8 @@ def coverage_text(markdown=False):
     for item in sorted(by_item):
         for c in by_item[item]:
             if markdown:
-                lines.append(f"| `{item}` | {c.source} | `{c.check}` | {SCENE_TEXT[c.scene]} | {c.strength} | {c.how} |")
+                also = f"（同一次运行里 {', '.join(c.also)} 也要通过）" if c.also else ""
+                lines.append(f"| `{item}` | {c.source} | `{c.check}` | {SCENE_TEXT[c.scene]} | {c.strength} | {c.how}{also} |")
             else:
                 lines.append(f"{item:<42} {c.source:<13} {c.check:<30} {c.scene:<8} {c.strength:<7} {c.how}")
     for item, why in records.NOT_CHECKABLE.items():
@@ -154,6 +223,107 @@ def coverage_text(markdown=False):
         text = f"由 {prefixes.split()[0]}… 等项推出：它们全部通过才算通过"
         lines.append(f"| `{item}` | 检查工具 | — | — | — | {text} |" if markdown else f"{item:<42} {text}")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- 覆盖表和源码的双向核对
+
+_CALL = re.compile(r"(?:\bcand::Record|\bg_records\.Record|(?<![\w:.])Rec)\s*\(")
+_LIT = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
+_TERNARY = re.compile(r'^[^"?]*\?\s*"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"$')
+
+
+def _strip_comments(text):
+    out = []
+    for line in text.splitlines():
+        quoted, cut = False, None
+        for i, ch in enumerate(line):
+            if ch == '"' and (i == 0 or line[i - 1] != "\\"):
+                quoted = not quoted
+            elif not quoted and line.startswith("//", i):
+                cut = i
+                break
+        out.append(line if cut is None else line[:cut])
+    return "\n".join(out)
+
+
+def _args(text, i, n):
+    """从左括号之后的位置 i 取前 n 个顶层参数（不认字符串里的逗号、括号）。"""
+    args, depth, start, quoted = [], 0, i, False
+    while i < len(text) and len(args) < n:
+        ch = text[i]
+        if ch == '"' and text[i - 1] != "\\":
+            quoted = not quoted
+        elif not quoted:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    args.append(text[start:i].strip())
+                    break
+                depth -= 1
+            elif ch == "," and depth == 0:
+                args.append(text[start:i].strip())
+                start = i + 1
+        i += 1
+    return args
+
+
+def _literals(arg):
+    """参数是字符串字面量或两个字面量的三元表达式时返回它们，否则 None（运行时拼出来的）。"""
+    if m := _LIT.match(arg):
+        return [m.group(1)]
+    if m := _TERNARY.match(arg):
+        return [m.group(1), m.group(2)]
+    return None
+
+
+def emitted_records(root=PROJECT):
+    """源码里写记录的地方：[(来源, 项或 None, 检查名, 文件:行)]。项是 None 表示项名在运行时拼出来（事件、Query 负载、detour 的
+    参数检查），只能按检查名核对。另返回问题（检查名不是字面量、写记录的文件不在 EMITTERS 里）。"""
+    out, problems = [], []
+    listed = {f for files in EMITTERS.values() for f in files}
+    for path in sorted((root / "core" / "src").rglob("*.cpp")):
+        rel = path.relative_to(root).as_posix()
+        if "cand::Record(" in path.read_text(encoding="utf-8") and rel not in listed and rel != "core/src/candidate.cpp":
+            problems.append(f"{rel} 写候选记录（cand::Record），但不在 candidate_check.EMITTERS 里")
+    for source, files in EMITTERS.items():
+        for f in files:
+            text = _strip_comments((root / f).read_text(encoding="utf-8"))
+            for m in _CALL.finditer(text):
+                head = text[max(0, m.start() - 12):m.start()]
+                if re.search(r"\b(void|bool)\s+$", head):
+                    continue  # 函数定义
+                args = _args(text, m.end(), 2)
+                line = text.count("\n", 0, m.start()) + 1
+                if len(args) < 2 or args[1] == "check":
+                    continue  # 转发参数的包装（probe_layout 的 Rec 调 g_records.Record(item, check, ...)）
+                checks = _literals(args[1])
+                if checks is None:
+                    problems.append(f"{f}:{line} 写记录的检查名不是字面量：{args[1][:60]}")
+                    continue
+                items = _literals(args[0]) or [None]
+                for item in items:
+                    for check in checks:
+                        out.append((source, item, check, f"{f}:{line}"))
+    return out, problems
+
+
+def source_consistency(root=PROJECT):
+    """覆盖表和源码的双向核对（U1 第四轮修复 FH，审核 D 的 D2-B1：combat.cpp 写 BuffGuidSize/guid_counter_u32，覆盖表里没有，候选场景
+    在城镇里一 buff_add 整个目录就不算；反过来覆盖表里 BuffGuidSize/add_returns_next_guid 从来不会写出来）。返回问题列表。"""
+    found, problems = emitted_records(root)
+    table = {(c.source, c.item, c.check) for c in records.COVERAGE}
+    dynamic = {(s, ch) for s, it, ch, _w in found if it is None}
+    literal = {(s, it, ch) for s, it, ch, _w in found if it is not None}
+    for source, item, check, where in found:
+        if item is not None and (source, item, check) not in table:
+            problems.append(f"{where} 写 {item}/{check}（{source}），覆盖表里没有")
+        elif item is None and not any(s == source and ch == check for s, _i, ch in table):
+            problems.append(f"{where} 写 {source}/{check}（项名运行时拼出），覆盖表里没有这个检查")
+    for source, item, check in sorted(table):
+        if (source, item, check) not in literal and (source, check) not in dynamic:
+            problems.append(f"覆盖表里的 {item}/{check}（{source}）没有源码写它")
+    return problems
 
 
 # ---------------------------------------------------------------- 离线预演
@@ -167,12 +337,14 @@ def write_run(folder, run_id, sha1, label, manifest_hash, values, checks, mutate
         f"[12:00:00.001] [WARN] ==================== 候选版本 {label}，仅限测试目录 ====================",
         f"[12:00:00.002] [WARN] 候选版本：exe SHA1 {sha1}，没有静态依据的项写结构化核对记录（{records.TAG}）",
         f"[12:00:00.300] [INFO] Darkest.exe {label}，SHA1 {sha1}，svn_revision=00",
-    ]
+    ] + [f"[12:00:00.4{i}0] [INFO] 插件 {name} 加载成功（版本 1.0.0）" for i, name in enumerate(PLUGINS)]
     for source in ("test_events", "probe_layout"):
         texts[source].append(f"[12:00:01.000] [INFO] 日志开始，DDCore 1.0.0，运行标识 {run_id}，插件 D:\\rig\\mods\\x\\{source}.dll")
     for i, c in enumerate(checks):
         data = {"v": 1, "run": run_id, "exe_sha1": sha1, "manifest_sha256": manifest_hash, "mode": "candidate", "label": label if c.source == "DDCore" else "",
                 "source": c.source, "scene": c.scene, "item": c.item, "value": values.get(c.item), "check": c.check, "observed": "模拟", "verdict": "pass"}
+        if c.source != "DDCore":
+            data["plugin_manifest_sha256"] = manifest_hash
         if mutate:
             data = mutate(dict(data))
             if data is None:
@@ -195,10 +367,7 @@ def self_check(out_dir=None):
     unknown = sorted({c.item for c in records.COVERAGE} - set(m.items))
     if unknown:
         problems.append(f"覆盖表里有清单没有的项：{unknown}")
-    sources = {s: "".join((PROJECT / f).read_text(encoding="utf-8") for f in EMITTERS[s]) for s in records.SOURCES}
-    for c in records.COVERAGE:
-        if f'"{c.check}"' not in sources[c.source]:
-            problems.append(f"{c.source} 的源文件里找不到检查名 \"{c.check}\"（{c.item}）")
+    problems += source_consistency()
     # 清单哈希和 confirm.py 的同一个算法
     try:
         from ddupdate import confirm  # noqa: PLC0415
@@ -239,9 +408,9 @@ def self_check(out_dir=None):
     if any(e["status"] != "pass" for i, e in full["items"].items() if e["expected"]):
         problems.append("预演 all_pass：有要通过的项没通过")
     case("menu_only_scope_menu", "menu", 0, menu)
-    case("menu_only_scope_full", "full", 2, menu, expect=lambda r: "EffectApplyResultSize" in r["missing"] and "ProtoActorDamage" in r["missing"])
+    case("menu_only_scope_full", "full", 2, menu, expect=lambda r: "EffectApplyResultSize" in r["missing"] and "TargetHit" in r["missing"])
     case("no_battle_scope_dungeon", "dungeon", 0, no_battle)
-    case("no_battle_scope_full", "full", 2, no_battle, expect=lambda r: "ProtoApplyHit" in r["missing"] and "EffectApplyResultSize" not in r["missing"])
+    case("no_battle_scope_full", "full", 2, no_battle, expect=lambda r: "TargetHit" in r["missing"] and "EffectApplyResultSize" not in r["missing"])
 
     def fail_one(d):
         if d["item"] == "ProtoListenerAdd":
@@ -285,14 +454,35 @@ def self_check(out_dir=None):
         f.write(f"[12:31:00.000] [INFO] 收到 event topic=x 字段: name='{records.TAG} {{\"v\":1}}'\n")
     if evaluate(folder, "menu")[0] != 3:
         problems.append("预演 record_mid_line：一行中间的记录没有被当作问题")
-    case("missing_one", "menu", 2, menu, lambda d: None if d["item"] == "ProtoQueryListenerAdd" else d,
-         expect=lambda r: r["missing"] == ["ProtoQueryListenerAdd"])
+    case("missing_one", "menu", 2, menu, lambda d: None if d["item"] == "UgcPath" else d,
+         expect=lambda r: r["missing"] == ["UgcPath"])
     # 弱检查：只有弱检查的项不算要通过的，也不会让退出码变成 0 以外
     weak = [c for c in checks if c.strength == "weak"]
     case("weak_only", "menu", 2, weak, expect=lambda r: "ProtoCreateAppSystems" in r["weak_only"])
     # 推出的项：Ev* 里缺一项时 NativePayloadFields 是 missing
     case("derived_missing", "full", 2, checks, lambda d: None if d["item"] == "EvHeroDeath_hero_id" else d,
          expect=lambda r: r["derived"]["NativePayloadFields"]["status"] == "missing" and r["derived"]["QueryPayloadFields"]["status"] == "pass")
+    # U1 第四轮修复 FH（审核 D 的 D2-N2）：插件的记录没有插件自己的清单哈希、或者和 DDCore 的不同：整个目录不算
+    case("plugin_hash_missing", "menu", 3, menu, lambda d: {k: v for k, v in d.items() if k != "plugin_manifest_sha256"})
+    case("plugin_hash_other", "menu", 3, menu, lambda d: {**d, "plugin_manifest_sha256": "1" * 64} if d["source"] == "probe_layout" else d)
+    # 审核 D 的 D2-B1：combat.cpp 在 buff_add 时写的 BuffGuidSize/guid_counter_u32 是覆盖表里的检查，目录照样算
+    guid = [c for c in checks if c.item == "BuffGuidSize" and c.check == "guid_counter_u32"]
+    if not guid:
+        problems.append("覆盖表里没有 BuffGuidSize/guid_counter_u32（审核 D 的 D2-B1）")
+    case("guid_counter", "town", 0, [c for c in checks if c.scene in ("menu", "town")])
+    # 审核 D 的 D3-B1：测试插件没有加载（DDModLoader.cfg 没启用）时直接报出原因
+    folder = temp / "plugin_skipped"
+    write_run(folder, run_id, sha1, label, manifest_hash, values, [c for c in menu if c.source == "DDCore"])
+    core = folder / "DDCore.log"
+    core.write_text("\n".join(ln for ln in core.read_text(encoding="utf-8").splitlines() if "probe_layout 加载成功" not in ln)
+                    + "\n[12:00:00.500] [INFO] 跳过（未在 GUI 中启用）-> D:\\rig\\mods\\DDProbe\\probe_layout.dll\n", encoding="utf-8")
+    (folder / "probe_layout.log").unlink()
+    code, report = evaluate(folder, "menu")
+    if code != 3 or not any("probe_layout 没有加载" in p and "DDModLoader.cfg" in p and "未在 GUI 中启用" in p for p in report["problems"]):
+        problems.append(f"预演 plugin_skipped：退出码 {code}，问题 {report['problems'][:2]}（预期 3，报出 probe_layout 没有加载和 cfg）")
+    # 带 also 的检查：InstStat 只有自己的记录、没有 sub_type 表的记录时不算
+    case("also_missing", "town", 2, [c for c in checks if c.scene in ("menu", "town") and not c.item.startswith("SubStat")],
+         expect=lambda r: "InstStat" in r["missing"] and r["items"]["InstStat"]["status"] == "needs_also")
     # 记录的顺序打乱、重复：结论不变
     shuffled = list(checks) + random.Random(7).sample(checks, 20)
     random.Random(11).shuffle(shuffled)

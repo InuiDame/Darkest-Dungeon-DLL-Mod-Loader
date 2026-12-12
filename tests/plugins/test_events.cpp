@@ -526,6 +526,8 @@ DD_EXPORT bool DD_CALL DDPlugin_Load(const DDApi* api)
         std::string why;
         if (g_records.Init(g_dd, "test_events", &why)) {
             g_dd.log().info("候选版本：对 native.*、query.* 负载里没有静态依据的字段写结构化核对记录（LAYOUT-RECORD）");
+        } else if (g_records.ManifestMismatch()) {
+            g_dd.log().error("不写候选版本的核对记录：{}", why);
         } else {
             g_dd.log().info("不写候选版本的核对记录：{}", why);
         }

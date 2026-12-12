@@ -15,6 +15,10 @@ target("dd_core_tests")
         "../core/src/game/phase_tracker.cpp", "../core/src/game/actors.cpp", "../core/src/guard.cpp",
         "../core/src/combat/logic.cpp", "../core/src/persist/store.cpp", "../core/src/game/layout_check.cpp",
         "../core/src/candidate.cpp")
+    -- U1 第四轮修复 FG（审核 D 的 D3-N5）：插件发现按 DDModLoader.cfg 的判定用真实的 discovery.cpp 测；加载器的版本号核对
+    -- （loader/version_check.h）按名字包含 layout_check.h、layout.h
+    add_files("../core/src/plugin/discovery.cpp")
+    add_includedirs("../core/src/game")
     -- 审核 B 备注 1（U1 修复 FD）：内置主题的「写」归类（Topic::hooked）要用真实的主题注册代码测，事件系统、combat、persist
     -- 的游戏侧实现也编进来（地址全空时只注册主题，不装 hook、不碰游戏）
     add_files("../core/src/game/game.cpp", "../core/src/events/system.cpp", "../core/src/combat/combat.cpp",
@@ -104,6 +108,8 @@ target("test_events")
     set_group("tests")
     -- U1 修复 FE：候选版本的核对记录要查清单项的值（layout_record.h），和 DDCore 同一份清单表
     add_files("plugins/test_events.cpp", "../core/src/game/layout_check.cpp")
+    -- U1 第四轮修复 FG（审核 D 的 D2-N2）：自己编进去的清单哈希写进记录，和 DDCore 的不同时不写记录（layout_record.h）
+    add_rules("dd.manifest_hash")
     add_cxflags("/Zc:preprocessor", { tools = "cl" })
 target_end()
 
@@ -139,6 +145,8 @@ target("probe_layout")
     set_default(false)
     set_group("tests")
     add_files("plugins/probe_layout.cpp", "../core/src/game/layout_check.cpp")
+    -- U1 第四轮修复 FG（审核 D 的 D2-N2）：自己编进去的清单哈希写进记录，和 DDCore 的不同时不写记录（layout_record.h）
+    add_rules("dd.manifest_hash")
     add_cxflags("/Zc:preprocessor", { tools = "cl" })
 target_end()
 

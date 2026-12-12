@@ -3,13 +3,14 @@
 //
 // 这里的代码尽量精简，协议处理全部在 DDCore 里：dbghelp.dll 是最难更新的文件。
 // 特征码来自 core/src/game/signatures.inc，和 DDCore、tools/dd_update.py 是同一份。
-// 加载器不读布局清单（layout.inc）：这里只用 CreateAppSystems 的特征码、偷取字节数和 DD_ENTRY，运行时的核对是下面的
+// 早期 hook 不读布局清单（layout.inc；主菜单版本号读，见 version_ui.h）：这里只用 CreateAppSystems 的特征码、偷取字节数和 DD_ENTRY，运行时的核对是下面的
 // 「唯一命中 + 命中位置是函数入口 + 入口字节和 DD_ENTRY 一致」，偷取字节数在编译期核对，不成立时不装早期 hook（U1b，
 // ADR 0036；函数入口和偷取字节数是 U1 修复 FA 加的，审核 A 的 S1、备注 4）。清单里唯一依赖 loader 的是 detour 的原型
 // （ProtoCreateAppSystems，没有静态依据），加载器核对不了，ADR 0036 列为局限。
 
 #include "../common/boot_abi.h"
 #include "../common/pattern.h"
+#include "seh_capture.h"
 #include "near_alloc.h"
 
 #include <cstdint>
@@ -154,8 +155,8 @@ static bool Install(const std::wstring& gameRoot, const std::wstring& binDir) {
 static bool InstallGuarded(const std::wstring& gameRoot, const std::wstring& binDir) {
     __try {
         return Install(gameRoot, binDir);
-    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
-        LogException(DD_ERROR, L"DDCore", L"安装早期 hook", g_lastException);
+    } __except (dd_loader::CaptureException(GetExceptionInformation(), &g_lastException)) {
+        LogCapturedException(DD_ERROR, L"DDCore", L"安装早期 hook", g_lastException);
         return false;
     }
 }
@@ -167,6 +168,7 @@ struct BootOutcome {
     DWORD loadError = 0;
     int result = dd::common::kCoreBootDisabled;
     bool crashed = false;
+    bool missingFile = false;  // DD Mod Lib 里没有 DDCore.dll
 };
 
 static void LoadCoreRaw(const wchar_t* path, BootOutcome& outcome, const dd::common::CoreBootInfo& info) {
@@ -191,8 +193,8 @@ static void LoadCoreRaw(const wchar_t* path, BootOutcome& outcome, const dd::com
         } else {
             outcome.result = g_coreBoot(&info);
         }
-    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
-        LogException(DD_ERROR, L"DDCore", L"加载并启动 DDCore", g_lastException);
+    } __except (dd_loader::CaptureException(GetExceptionInformation(), &g_lastException)) {
+        LogCapturedException(DD_ERROR, L"DDCore", L"加载并启动 DDCore", g_lastException);
         outcome.crashed = true;
     }
     if (missingBoot || missingAfter) {
@@ -203,8 +205,8 @@ static void LoadCoreRaw(const wchar_t* path, BootOutcome& outcome, const dd::com
 static void AfterCoreRaw(bool* crashed) {
     __try {
         g_coreAfter();
-    } __except ((g_lastException = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER)) {
-        LogException(DD_ERROR, L"DDCore", L"DDCore 的 AppSystemsCreated", g_lastException);
+    } __except (dd_loader::CaptureException(GetExceptionInformation(), &g_lastException)) {
+        LogCapturedException(DD_ERROR, L"DDCore", L"DDCore 的 AppSystemsCreated", g_lastException);
         *crashed = true;
     }
 }
@@ -229,12 +231,17 @@ extern "C" void* __fastcall DDEarly_CreateAppSystemsDetour(void* a1) {
         LoadCoreRaw(path.c_str(), outcome, info);
     } else {
         outcome.loadError = ERROR_FILE_NOT_FOUND;
+        outcome.missingFile = true;
     }
 
     const bool usable = g_coreBoot && g_coreAfter && !outcome.crashed && outcome.result != dd::common::kCoreBootDisabled;
     if (outcome.crashed) {
         g_diag.core = L"启动异常（已隔离）";
         LogError(L"DDCore", L"DDCore 启动时发生异常，已隔离，游戏继续运行");
+    } else if (!outcome.core && outcome.missingFile) {
+        // 正式安装的常态：DD Mod Lib 里没有 DDCore.dll（审核 D 的 D3-N2：原来每次启动写一条 ERROR，排错时像是出了问题）
+        g_diag.core = L"未安装";
+        LogInfo(L"DDCore", L"DD Mod Lib 里没有 DDCore.dll，不启动新协议功能（没有新协议插件时不需要它）");
     } else if (!outcome.core) {
         g_diag.core = L"未加载（" + std::to_wstring(outcome.loadError) + L"）";
         LogError(L"DDCore", L"未加载 DDCore.dll（" + DescribeLoadFailure(path, outcome.loadError) +

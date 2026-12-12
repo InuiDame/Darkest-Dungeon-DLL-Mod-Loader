@@ -1,6 +1,6 @@
 // DD_SIG(id, kind, required, steal, capture, "pattern")
 //
-// 全部特征码的唯一来源，加载器、DDCore 和 tools/dd_update.py 都从这里读取。游戏布局常量（结构偏移、虚表槽位、
+// 全部特征码的唯一来源，加载器（早期 hook、主菜单版本号）、DDCore 和 tools/dd_update.py 都从这里读取。游戏布局常量（结构偏移、虚表槽位、
 // 枚举表、事件负载）在同目录的 layout.inc，两个文件合起来是「布局清单」。
 //   kind      HOOK        capture 无意义，steal 是函数入口的偷取字节数，由 dd_update.py verify 校验指令边界
 //             GLOBAL      capture 是 pattern 中 rip 相对位移（disp32）的偏移，解析结果指向全局变量
@@ -10,7 +10,9 @@
 //                         解析出多个候选时，只有 DD_RUNTIME_SELECT 标记的项才允许，运行时按内容选唯一一个
 //             CODE        解析结果是 pattern 命中位置本身（函数入口）
 //   required  REQUIRED 缺失时 DDCore 整体停用；LOADER 由加载器在 DllMain 里解析，DDCore 不重复扫描
-//             （此时入口已被加载器打补丁，特征码匹配不到）；OPT 缺失时只写日志，只影响依赖它的主题；
+//             （此时入口已被加载器打补丁，特征码匹配不到）。依赖表有 loader（早期 hook）的 LOADER 缺失时 DDCore 不启动，
+//             和 REQUIRED 一样算必需项；只有 loader.version_ui 的（主菜单版本号）缺失时只是不显示版本号，按可选项算；
+//             OPT 缺失时只写日志，只影响依赖它的主题；
 //             ANCHOR 只给 layout.inc 的依据当锚点（定位依据所在的函数），DDCore 不用它的地址，
 //             缺失时只影响以它为锚点的依据（这些清单项算作不能核实）
 //   steal     HOOK 的偷取字节数，GLOBAL/CODE 填 0
@@ -264,7 +266,25 @@ DD_DEPS(AppShutdown, "persist")
 DD_SIG(StorageManager, GLOBAL, OPT, 0, 11, "45 33 ED 4C 89 6C 24 58 48 8B 0D ?? ?? ?? ?? 4C 8B 41 38 49 83 C0 20")
 DD_DEPS(StorageManager, "persist")
 
+// ---- 加载器的版本号显示（loader/version_ui.h，LOADER；U1 第四轮修复 FG，审核 D 的 D3-S1）----
+// FrontEndDisplay::PrePanelShowInternal（4162B0，离线版 405AF0）把构建号格式化进 0x100 字节栈缓冲的调用序列（416D8D，离线版 4065C3）：
+//   lea rdx,[str_build_number]; lea rcx,[rbp+130h]; call 构造 LocalizedString; mov r9d,[构建号]; mov r8d,100h;
+//   lea rdx,[rbp+1C0h]; lea rcx,[rbp+130h]; call 格式化函数
+// 加载器只把第二条 call（命中 + BuildNumberCallOffset，416DBB / 4065F1）的 rel32 换成跳板，不改格式化函数的入口（它另有 200 多个
+// 调用点）。capture 3 是第一条 lea 的位移，解析结果是本地化键 str_build_number（.rdata，同一性依据核对字符串内容）。
+// LOADER：DDCore 不扫描（这条 call 已被加载器改过）；依赖表只有 loader.version_ui，失效时只是主菜单不显示加载器版本号
+DD_SIG(BuildNumberCall, GLOBAL, LOADER, 0, 3, "48 8D 15 ?? ?? ?? ?? 48 8D 8D 30 01 00 00 E8 ?? ?? ?? ?? 44 8B 0D ?? ?? ?? ?? 41 B8 ?? ?? ?? ?? 48 8D 95 C0 01 00 00 48 8D 8D 30 01 00 00 E8 ?? ?? ?? ??")
+DD_DEPS(BuildNumberCall, "loader.version_ui")
+// LocalizedString 的格式化函数（444CB0，离线版 432E90）：char* (LocalizedString* rcx, char* 缓冲 rdx, int 容量 r8d, ...)，变参：
+// 入口把 r8d、r9 存进 home 区，lea rax,[rsp+58h] 当 va_list。整个映像里这段入口唯一，CODE 的命中位置就是函数入口
+DD_SIG(BuildNumberFormat, CODE, LOADER, 0, 0, "44 89 44 24 18 4C 89 4C 24 20 48 83 EC 38 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 28 48 8D 44 24 58 4C 8D 4C 24 20 48 89 44 24 20 E8")
+DD_DEPS(BuildNumberFormat, "loader.version_ui")
+
 // ---- 布局清单的锚点（ANCHOR）：只给 layout.inc 的依据定位函数，DDCore 不用它们的地址 ----
+// effect 加单条 buff 的帮助函数（4CA390，离线版 4B84A0；EffectApplyInternal 4C5050 里的 lambda _Do_call 4CCE20 转调）：最后调槽位 13，
+// 把返回的组 guid 追加到 EffectApplyResult+8。给 EffectApplyResultSize 的反汇编复核关联函数用（DD_FUNC，审核 D 的 D2-S1）
+DD_SIG(EffectAddBuff, CODE, ANCHOR, 0, 0, "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8B F9 0F 29 74 24 30 48 8B 49 18 0F 28 D3")
+DD_DEPS(EffectAddBuff, "check")
 // Buff::Instance 的构造（431240，离线版 41F370）：duration = -1、duration_type = 9 的默认值在这里写
 DD_SIG(BuffInstanceCtor, CODE, ANCHOR, 0, 0, "48 89 5C 24 10 48 89 4C 24 08 57 48 83 EC 30 48 8B D9 C6 41 04 00")
 DD_DEPS(BuffInstanceCtor, "check")
@@ -276,6 +296,11 @@ DD_DEPS(ListenerEntryVtable, "check")
 // 给 VtSlotStress 的依据当 REL32 的目标（U1 修复 FA）。生成表把它误标成 Actor::RemoveBuffsOfSource
 DD_SIG(ActorStressInternal, CODE, ANCHOR, 0, 0, "48 8B C4 48 89 58 18 48 89 68 20 56 57 41 56 48 81 EC 10 01 00 00 0F 29 70 D8 0F 29 78 C8 0F 28 F2 48 8B FA 48 8B D9 F3 0F 10 B9")
 DD_DEPS(ActorStressInternal, "check")
+// Buff::Instance 的存档函数（4A9D00，离线版 497E70；Actor::Save 对每条 buff 调用它，knowledge/dd1/combat.md）：按键名逐个写字段
+// （lea r8,[rdi+偏移] 或 mov eax,[rdi+偏移]，再 lea rdx,'键名'，调用存档写入器的虚函数）。给 InstTarget 的反汇编复核关联函数用
+// （DD_FUNC，U1 第四轮修复续 FI）：4A9E35 mov eax,[rdi+0A8h] 紧跟 lea rdx,'target'。入口到读第一个字段（mov eax,[rcx]）都在模式里
+DD_SIG(BuffInstanceSave, CODE, ANCHOR, 0, 0, "48 89 5C 24 18 48 89 74 24 20 57 48 83 EC 30 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 28 8B 01 4C 8D 44 24 20")
+DD_DEPS(BuffInstanceSave, "check")
 
 // 已知的 exe 版本：accept 时核对过布局清单。未知 SHA1 时按 ADR 0036 处理（只能离线核对、没有静态依据的布局项不能核对，
 // 依赖它们的写能力停用），已经不是 ADR 0006 的「特征码全部命中就只警告」

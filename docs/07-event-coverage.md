@@ -110,7 +110,7 @@
 | `query.InventoryExtraStackingLimitQuery` | 是 | 4 | 可写 | 否 |  |  |  |
 | `query.InventoryReplacementEffectIdQuery` | 是 | 4 | 可写 | 否 |  |  |  |
 | `query.LootDarknessBuffQuery` | 是 | 4 | 可写 | 否 |  |  |  |
-| `query.TownGoldInterestBuffQuery` | 否 | 2 | 可写 | 否 |  |  | 游戏没有 Listener 类型描述符（没有派发点），不可用；不可用：没有 Listener<T> 虚表：游戏没有对应的 Listener 类型描述符（类型没有派发点，无法用 __RTDynamicCast 伪造） |
+| `query.TownGoldInterestBuffQuery` | 否 | 2 | 可写 | 否 |  |  | 游戏没有 Listener 类型描述符（没有派发点），不可用；`interest` 字段从 U1 第四轮修复续 FI 起只读（`QueryDefs` 的 writable=false，主题本身仍按 Query 报可写，没有可写的字段）；不可用：没有 Listener<T> 虚表：游戏没有对应的 Listener 类型描述符（类型没有派发点，无法用 __RTDynamicCast 伪造） |
 | `query.TownVisitIdleStressBuffQuery` | 是 | 3 | 可写 | 是 | 主线程 | 75/0 |  |
 | `query.ProvisionSupplyBuffQuery` | 是 | 2 | 可写 | 是 | 主线程 | 1/0 |  |
 | `query.ProvisionIsItemTooltipsEnabledQuery` | 是 | 2 | 可写 | 是 | 主线程 | 135/0 |  |

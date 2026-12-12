@@ -287,7 +287,7 @@
     {"name": "query.LootDarknessBuffQuery", "kind": "query", "writable": true, "cancellable": false, "available": true, "reason": "",
      "fields": [{"name": "name", "type": "string", "write": false}, {"name": "light", "type": "float", "write": false}, {"name": "result", "type": "pointer", "write": true}, {"name": "arg", "type": "int", "write": false}]},
     {"name": "query.TownGoldInterestBuffQuery", "kind": "query", "writable": true, "cancellable": false, "available": false, "reason": "没有 Listener<T> 虚表：游戏没有对应的 Listener 类型描述符（类型没有派发点，无法用 __RTDynamicCast 伪造）",
-     "fields": [{"name": "name", "type": "string", "write": false}, {"name": "interest", "type": "int", "write": true}]},
+     "fields": [{"name": "name", "type": "string", "write": false}, {"name": "interest", "type": "int", "write": false}]},
     {"name": "query.TownVisitIdleStressBuffQuery", "kind": "query", "writable": true, "cancellable": false, "available": true, "reason": "",
      "fields": [{"name": "name", "type": "string", "write": false}, {"name": "stress_relief", "type": "float", "write": true}, {"name": "flag", "type": "bool", "write": true}]},
     {"name": "query.ProvisionSupplyBuffQuery", "kind": "query", "writable": true, "cancellable": false, "available": true, "reason": "",

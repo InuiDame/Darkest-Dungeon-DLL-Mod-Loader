@@ -7,7 +7,7 @@
     python -B DD.ModLoader/tools/dd_update.py repair --exe 新exe [--baseline 基线.json] [--apply --label 版本名] [--tree 源码目录]
         [--sigs 特征码文件 [--layout 布局清单]] [--out 目录] [--min-confidence high|medium] [--old-exe 旧exe]
     python -B DD.ModLoader/tools/dd_update.py accept --exe 新exe [--label 版本名] [--replace] [--tree 源码目录]
-        [--confirm-template 文件 | --confirm 文件] [--allow-optional] [--yes（只给副本）]
+        [--confirm-template 文件 | --confirm 文件] [--allow-optional] [--yes（只给副本）] [--sigs 插件特征码 --out 目录]
     python -B DD.ModLoader/tools/dd_update.py audit tools/baseline/confirm/<版本名>.json [--tree 源码目录]
     python -B DD.ModLoader/tools/dd_update.py blind [--baseline 基线.json --exe exe] [--json 输出.json]
     python -B DD.ModLoader/tools/dd_update.py selftest [--only blind,mutants,mcheck,roundtrip,compare] [--samples 名字,...]
@@ -23,8 +23,10 @@ repair     对 verify 失败的项在新 exe 里定位，重新生成特征码�
            对照表；--apply 写进清单（--tree 时写进副本），未知版本同时写候选记录 DD_CANDIDATE_BUILD，再 verify。
            不改 DD_KNOWN_BUILD。见 ddupdate/repair.py。
 accept     verify 通过、确认清单核对过、用户在终端里输入 yes 之后，把候选记录换成 DD_KNOWN_BUILD（没有候选记录时直接加），
-           生成这个版本的基线和确认记录。accept 是用户的步骤（ADR 0035），代理只在副本里跑（--tree、--yes）。
-audit      事后复查确认记录：清单哈希、accept 的逐行改动、证据文件的 sha256、运行记录（见 ddupdate/confirm.py 的 audit）。
+           生成这个版本的基线和确认记录。accept 是用户的步骤（ADR 0035），代理只在副本里跑（--tree、--yes）；写到仓库主清单
+           （按解析后的路径判断）时不能 --yes。插件的 --sigs 要 --out。
+audit      事后复查确认记录：清单哈希、accept 的逐行改动、证据文件的 sha256、运行记录和用到的候选运行目录里的不通过记录（见
+           ddupdate/confirm.py 的 audit）。退出码 0 对得上、1 对不上、2 记录读不了、3 记录对得上但证据已经不在。
 blind      跨版本盲定位自测：以一个版本的基线、不用现有特征码，在另一个版本里定位全部特征码项并和现有结果比较，
            错误必须为 0。
 selftest   U1 的全部自测（盲定位、变异样本、清单变异、往返、C++/Python 对照），全部通过时退出码 0，见 ddupdate/selftest.py。

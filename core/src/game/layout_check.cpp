@@ -650,7 +650,8 @@ std::string CheckHookEntry(const FunctionTable& table, std::uint32_t hit)
         Hex(static_cast<std::int64_t>(hit) - static_cast<std::int64_t>(primary)) + "）";
 }
 
-std::vector<SigResult> ResolveSignatures(const ImageView& image, const Scanner& scanner, bool scanLoader, const FunctionTable* table)
+std::vector<SigResult> ResolveSignatures(const ImageView& image, const Scanner& scanner, bool scanLoader, const FunctionTable* table,
+    const std::vector<bool>* only)
 {
     const auto& defs = Signatures();
     std::vector<SigResult> out(defs.size());
@@ -680,6 +681,10 @@ std::vector<SigResult> ResolveSignatures(const ImageView& image, const Scanner& 
         SigResult& r = out[i];
         if (def.need == SigNeed::Loader && !scanLoader) {
             r.problem = "加载器专用（入口已被加载器打了补丁），DDCore 不扫描";
+            continue;
+        }
+        if (only && (i >= only->size() || !(*only)[i])) {
+            r.problem = "这次只解析指定的特征码，没有扫描";
             continue;
         }
         r.scanned = true;
@@ -996,6 +1001,7 @@ namespace {
 const DepInfo kDepInfo[] = {
     { "core", true },               // DDCore 整体：装每帧 hook。不因「不能核对」停用的例外见 BuildGate
     { "loader", true },             // 加载器的早期 hook（在加载器里判断，DDCore 不管）
+    { "loader.version_ui", true },  // 加载器在主菜单显示版本号：只换一条 call 的 rel32（在加载器里判断，DDCore 不管）
     { "events.native", true },      // 调用 ListenerAdd 往游戏的 listener 列表里注册，游戏经布局调用我们的 std::function
     { "events.query", true },       // 同上，回调还能写回 Query 的结果
     { "pvp", true },                // 写操作和 .pre 主题的前提，判错会让 PvP 对局不同步
@@ -1047,6 +1053,11 @@ bool TopicMatches(std::string_view pattern, std::string_view name)
     return pattern == name;
 }
 }  // namespace
+
+bool IsLoaderDep(Dep dep)
+{
+    return dep == Dep::Loader || dep == Dep::LoaderVersionUi;
+}
 
 const DepInfo& InfoOf(Dep dep)
 {
@@ -1130,10 +1141,13 @@ CheckReport RunCheck(const ImageView& image, const Scanner& scanner, const std::
     for (const auto& ev : evidence) {
         report.evidence.push_back(evaluator.Evaluate(ev));
     }
-    // 特征码的同一性依据（id 是特征码名字）不成立：这条特征码可能绑到了别的函数
+    // 特征码的同一性依据（id 是特征码名字）不成立：这条特征码可能绑到了别的函数。没有扫描的特征码（DDCore 里的 LOADER）不算：
+    // 它的同一性依据只能是 Blocked，由加载器自己求值（U1 第四轮修复 FG，审核 D 的 D3-S1；对照测试扫描全部特征码，不受影响）
     std::set<std::string_view> misbound;
     for (std::size_t i = 0; i < evidence.size(); ++i) {
-        if (FindItem(evidence[i].item) < 0 && FindSig(evidence[i].item) >= 0 && report.evidence[i].status != EvStatus::Ok) {
+        const int si = FindItem(evidence[i].item) < 0 ? FindSig(evidence[i].item) : -1;
+        if (si >= 0 && report.evidence[i].status != EvStatus::Ok &&
+            (static_cast<std::size_t>(si) >= sigs.size() || sigs[static_cast<std::size_t>(si)].scanned)) {
             misbound.insert(evidence[i].item);
         }
     }
@@ -1252,7 +1266,7 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
                 if (dep == Dep::Check) {
                     continue;
                 }
-                if (dep == Dep::Loader) {
+                if (IsLoaderDep(dep)) {
                     loaderItems.push_back(item.id);
                     continue;
                 }
@@ -1274,7 +1288,7 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
                 if (dep == Dep::Check) {
                     continue;
                 }
-                if (dep == Dep::Loader) {
+                if (IsLoaderDep(dep)) {
                     loaderItems.push_back(item.id);
                     continue;
                 }
@@ -1289,8 +1303,26 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
         }
     };
 
+    // 依赖表里只有加载器的词（loader、loader.version_ui）的项：依据挂在 LOADER 特征码上时 DDCore 不扫描、没法求值（Blocked），
+    // 由加载器自己核对，这里只列进 loaderItems，不记「没法求值」的警告（U1 第四轮修复 FG，审核 D 的 D3-S1）
+    const auto loaderOnly = [&](const ItemDef& item) {
+        bool any = false;
+        for (const auto word : SplitWords(item.deps)) {
+            Dep dep{};
+            if (!ParseDep(word, &dep) || !IsLoaderDep(dep)) {
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    };
+
     for (std::size_t i = 0; i < items.size(); ++i) {
         const ItemDef& item = items[i];
+        if (report.items[i] == ItemState::Blocked && loaderOnly(item)) {
+            loaderItems.push_back(item.id);
+            continue;
+        }
         switch (report.items[i]) {
         case ItemState::Ok:
             break;
@@ -1342,7 +1374,7 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
         for (const auto word : SplitWords(Signatures()[static_cast<std::size_t>(si)].deps)) {
             if (word.substr(0, 6) == "topic:") {
                 gate.DisableTopic(std::string(word.substr(6)), false, "特征码 " + name + " 的同一性依据不成立");
-            } else if (Dep dep{}; ParseDep(word, &dep) && dep != Dep::Check && dep != Dep::Loader) {
+            } else if (Dep dep{}; ParseDep(word, &dep) && dep != Dep::Check && !IsLoaderDep(dep)) {
                 gate.Disable(dep, "特征码 " + name + " 的同一性依据不成立");
             } else {
                 continue;
@@ -1403,7 +1435,7 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
                     for (const auto word : SplitWords(Signatures()[s].deps)) {
                         if (word.substr(0, 6) == "topic:") {
                             gate.DisableTopic(std::string(word.substr(6)), false, "特征码 " + std::string(member) + "：" + why);
-                        } else if (Dep dep{}; ParseDep(word, &dep) && dep != Dep::Check && dep != Dep::Loader) {
+                        } else if (Dep dep{}; ParseDep(word, &dep) && dep != Dep::Check && !IsLoaderDep(dep)) {
                             gate.Disable(dep, "特征码 " + std::string(member) + "：" + why);
                         } else {
                             continue;
@@ -1448,8 +1480,9 @@ Gate BuildGate(const CheckReport& report, const std::vector<SigResult>& sigs, bo
             "；按 ADR 0036 的例外照常（按「写」停用就等于未知版本 DDCore 整体停用）");
     }
     if (!loaderItems.empty()) {
-        say(1, "加载器依赖的布局项（" + joinIds(loaderItems) +
-            "）由加载器自己核对（唯一命中、DD_ENTRY、函数入口、偷取字节数），加载器不读布局清单，DDCore 不管");
+        // 已知版本上这里只有主菜单版本号那几项（依据挂在 LOADER 特征码上，DDCore 没扫描），是常态，只记信息
+        say(knownBuild ? 0 : 1, "加载器依赖的布局项（" + joinIds(loaderItems) +
+            "）由加载器自己核对（早期 hook：唯一命中、DD_ENTRY、函数入口、偷取字节数；主菜单版本号：特征码和 layout.inc 的依据），DDCore 不管");
     }
     if (knownBuild && candidate && (acceptedOffline || acceptedNone)) {
         say(1, "候选版本：只能离线核对的 " + std::to_string(acceptedOffline) + " 项、没有静态依据的 " + std::to_string(acceptedNone) +

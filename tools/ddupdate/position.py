@@ -19,7 +19,11 @@
      落在别处是 disagree，对齐不可用是 unknown。
   5. ENTRY（模式只在起点处匹配）：起点所在的函数要是基线里这条依据所在函数的对应函数（已确认的对应关系，没有时按指纹相似度），
      再按 4 核对起点落在对齐到的那条指令上。起点就是特征码的命中位置或解析结果（HIT、TARGET）、函数已经确认时，指令对齐
-     给不出结果也算对上（位置由特征码决定）；起点依赖这一项的值（HIT_VALUE）时对齐给不出结果就是 unknown。
+     给不出结果也算对上（位置由特征码决定）；起点依赖这一项的值（HIT_VALUE）时对齐给不出结果就是 unknown。起点是特征码
+     解析到的只读数据（例如 BuildNumberCall 解析到的字符串，U1 第四轮修复 FH）时没有函数可比，位置就是特征码的解析结果，
+     算对上；U1 第四轮修复续 FJ 按主线的决定收窄成：这条依据是这个特征码自己的同一性依据（依据的对象就是它的起点特征码，只要求
+     唯一命中、不读值，命中就是成立），起点是 HIT/TARGET，解析到只读数据节（已初始化、可读、不可写、不可执行），基线里这条
+     依据当时也不在函数里。起点在 .text 里但不在任何函数里、在可写的数据节里、或者依据是清单项的依据时，仍然是无法确认。
   6. 起点是虚表槽（VSLOT、VSLOT_VALUE）的依据，先核对槽里的函数和基线里这条依据当时用的那个函数是同一个函数。基线
      （U1 修复 FC 起）存了每张虚表每一槽的函数（baseline.vtables）：有异常目录表项的函数比开头的规范化指令（相似度不低于
      阈值），叶函数比机器码（rip 位移、分支 rel 掩掉）。机器码相同是同一个函数；只是形状相同（取字段的 getter 换了位移，或者
@@ -221,6 +225,13 @@ class PositionCheck:
             return None
         return self.image.enclosing_function(origin)
 
+    def readonly_identity(self, ev, hit):
+        """规则 5 的数据起点（U1 第四轮修复续 FJ，主线在 fix-brief-5.md 的决定）：这条依据是特征码 ev.sig 自己的同一性依据（ev.item 就是
+        ev.sig，只要求唯一命中、不读值，所以走到这里就是成立的），起点是它的命中或解析结果（HIT、TARGET），ENTRY 的起点就是 hit，
+        hit 在只读数据节里。"""
+        return (ev.item == ev.sig and ev.read == "NONE" and ev.origin in ("HIT", "TARGET") and ev.where == "ENTRY"
+                and not self.image.in_text(hit) and self.image.in_readonly_data(hit))
+
     def entry_position(self, view, sig_results, ev, hit):
         """ENTRY 依据（规则 5）。"""
         rec = self.record(ev)
@@ -228,6 +239,11 @@ class PositionCheck:
             return UNKNOWN, "基线里这条依据当时不成立或没有记录"
         old_func = rec.get("function")
         new_func = self.image.enclosing_function(hit)
+        if old_func is None and new_func is None and self.readonly_identity(ev, hit):
+            # U1 第四轮修复 FH：起点是特征码解析到的数据（BuildNumberCall 的同一性依据在 .rdata 的 str_build_number 上按 ENTRY 匹配），
+            # 不在任何函数里，位置就是特征码的解析结果（规则 5 的「位置由特征码决定」），特征码本身另有同一性检查。原来这里一律
+            # unknown，任何未知版本上 BuildNumberCall 都是「依据位置无法确认」，accept 一律拒绝。U1 第四轮修复续 FJ 收窄（readonly_identity）
+            return AGREE, "起点是特征码自己的同一性依据解析到的只读数据，位置由特征码决定"
         if old_func is None or new_func is None:
             return UNKNOWN, "起点不在异常目录记录的函数里，没法和基线对照"
         mapped = self.matcher.new_of(old_func) if self.matcher is not None else None

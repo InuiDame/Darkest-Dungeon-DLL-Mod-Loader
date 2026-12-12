@@ -11,19 +11,7 @@ target("DDCore")
     add_headerfiles("src/**.h", "src/game/signatures.inc", "src/game/layout.inc")
     add_syslinks("shlwapi")
 
-    -- U1 修复 FE：清单的内容哈希编进 DDCore（候选版本的核对记录带上它，accept 时和当时的清单比对）。算法和
-    -- tools/ddupdate/confirm.py 的 manifest_sha256 相同：依次是 "signatures.inc\0" + 内容 + "\0"、"layout.inc\0" + 内容 + "\0"，
-    -- 内容的换行统一成 LF。每次 xmake 加载工程时重算，清单变了宏跟着变、DDCore 重新编译
-    on_load(function (target)
-        local game = path.join(target:scriptdir(), "src", "game")
-        local data = ""
-        for _, name in ipairs({ "signatures.inc", "layout.inc" }) do
-            local text = io.readfile(path.join(game, name), { encoding = "binary" }) or ""
-            text = text:gsub("\r\n", "\n")
-            data = data .. name .. "\0" .. text .. "\0"
-        end
-        local file = path.join(target:autogendir(), "manifest_hash_input.bin")
-        io.writefile(file, data, { encoding = "binary" })
-        target:add("defines", "DD_MANIFEST_SHA256=\"" .. hash.sha256(file):lower() .. "\"")
-    end)
+    -- U1 修复 FE：清单的内容哈希编进 DDCore（候选版本的核对记录带上它，accept 时和当时的清单比对）。算法见 xmake/native.lua 的
+    -- dd.manifest_hash（U1 第四轮修复 FG 把原来写在这里的 on_load 挪成规则，test_events、probe_layout 共用）
+    add_rules("dd.manifest_hash")
 target_end()

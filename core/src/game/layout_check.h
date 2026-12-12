@@ -192,9 +192,10 @@ struct SigResult {
 std::string CheckHookEntry(const FunctionTable& table, std::uint32_t hit);
 
 // 按 Signatures() 的顺序解析全部特征码（和 sigs.resolve 同义，另加 CheckHookEntry）。scanLoader 为 false 时 LOADER 不扫描。
-// table 是这个映像的函数表（RunCheck 可以共用同一个），为空时临时建一个
+// table 是这个映像的函数表（RunCheck 可以共用同一个），为空时临时建一个。only 不为空时只扫描其中为 true 的特征码（下标同
+// Signatures()），其余按没有扫描处理（scanned 为 false）：加载器在 DllMain 里只解析自己用的几条（U1 第四轮修复 FG）
 std::vector<SigResult> ResolveSignatures(const ImageView& image, const Scanner& scanner, bool scanLoader,
-    const FunctionTable* table = nullptr);
+    const FunctionTable* table = nullptr, const std::vector<bool>* only = nullptr);
 
 // ---------------------------------------------------------------- 依据求值
 
@@ -247,6 +248,7 @@ private:
 enum class Dep : std::uint8_t {
     Core,
     Loader,
+    LoaderVersionUi,  // 加载器的主菜单版本号（U1 第四轮修复 FG，审核 D 的 D3-S1）：和 Loader 一样由加载器自己核对，DDCore 不管
     EventsNative,
     EventsQuery,
     Pvp,
@@ -277,6 +279,8 @@ struct DepInfo {
 
 const DepInfo& InfoOf(Dep dep);
 bool ParseDep(std::string_view word, Dep* out);
+// 加载器的依赖词（loader、loader.version_ui）：由加载器自己核对，DDCore 不按它们停用能力（BuildGate）
+bool IsLoaderDep(Dep dep);
 
 // 停用开关的状态。只在启动时写（单线程），之后各服务只读
 class Gate

@@ -57,12 +57,14 @@ class Image:
         headers = pe.OPTIONAL_HEADER.SizeOfHeaders
         self.mem[:headers] = raw[:headers]
         self.sections = {}
+        self.section_flags = {}   # 节名 -> Characteristics（U1 第四轮修复续 FJ：position.py 认只读数据节）
         for s in pe.sections:
             name = s.Name.rstrip(b"\0").decode(errors="replace")
             data = s.get_data()
             end = min(s.VirtualAddress + len(data), self.size)
             self.mem[s.VirtualAddress:end] = data[:end - s.VirtualAddress]
             self.sections.setdefault(name, (s.VirtualAddress, s.VirtualAddress + s.Misc_VirtualSize))
+            self.section_flags.setdefault(name, s.Characteristics)
         self.text_start, self.text_end = self.sections[".text"]
         self._text = bytes(self.mem[self.text_start:self.text_end])
         self._load_functions(pe)
@@ -137,6 +139,14 @@ class Image:
             if start <= rva < end:
                 return name
         return None
+
+    def in_readonly_data(self, rva):
+        """rva 在只读数据节里：已初始化数据、可读，不可写、不可执行（.rdata 这类）。"""
+        name = self.section_of(rva)
+        if name is None:
+            return False
+        flags = self.section_flags.get(name, 0)
+        return bool(flags & 0x40) and bool(flags & 0x40000000) and not flags & 0x80000000 and not flags & 0x20000000
 
     def in_text(self, rva):
         return self.text_start <= rva < self.text_end

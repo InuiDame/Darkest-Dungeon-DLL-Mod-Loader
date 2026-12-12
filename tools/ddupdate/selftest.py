@@ -20,7 +20,9 @@
              方式；U1 修复 FF：夹具的候选运行记录、关联函数里的反汇编复核、DD_ATTEST 的人工声明填对以后能接受，20 多种空洞、
              对不上的确认（审核 B 的应修 2、审核 C 的阻断 1 的形状）都被拒绝；交互确认没有输入、输入不是 yes 时拒绝；答 yes 以后
              候选记录原地换成 DD_KNOWN_BUILD，基线、确认记录（确认人、交互、两个清单哈希、逐行改动、人工声明）按预期写；audit
-             对得上时 0、证据或清单改过时 1；仓库里的清单和基线不变
+             对得上时 0、证据或清单改过时 1；仓库里的清单和基线不变。U1 第四轮修复续 FJ：不再在进程里模拟运行检查，模板里每一项都
+             要有能用的方式（交主线的 PENDING_ATTEST 除外，先断言没有方式的正好是它们，再在副本里给它们加 DD_ATTEST），用夹具记录
+             （含 FI 的新检查）、宽度核对、成批的人工声明把 accept、audit 走完；成批声明的反例（照抄、没写理由、通配、跨结构、夹带）
   gate       （U1 修复 FB）规则自检：cpp_compare 的分类规则（self_check）；LOADER 的 GLOBAL 指向 .text 时失效（审核 A 备注 2）、
              HOOK 偷取不到 5 字节时清单检查和 verify 都报（备注 4）；GLOBAL_ANY 的命中函数换成别的模板族、候选数和基线不同时
              判误绑定（S6）；accept 的拦截（B2、B1）：enum.exe（离线依据失效）、
@@ -68,6 +70,11 @@ from .manifest import PROJECT
 OUT_DIR = PROJECT / "build" / "u1d" / "selftest"
 STEPS = ("blind", "mutants", "mcheck", "confirm", "roundtrip", "gate", "compare")
 ROUNDTRIP_SAMPLE = "struct_shift"
+# 交主线的项（U1 第四轮修复续 FJ）：近邻错值规则（confirm.imm_ambiguity）以后没有任何确认方式、FJ 不能改清单的。往返断言没有方式的项
+# 正好是这些，在副本里给它们加 DD_ATTEST 模拟主线的决定，再把 accept 走完。主线决定以后（加进 layout.inc，或者补检查）从这里删掉
+PENDING_ATTEST = {
+    "EffectNameCap": "只读（effect.* 负载按它把名字复制进局部缓冲），反汇编复核的 0x40 区分不出 0x38/0x44/0x48，等主线决定加 DD_ATTEST",
+}
 TREE_PARTS = ("common", "core", "examples", "loader", "lua", "sdk", "spikes", "templates", "tests", "tools", "xmake",
               "xmake.lua", ".gitattributes")
 
@@ -133,6 +140,11 @@ def check_sample(step, sample, manifest, baselines, base_res, out_dir, args):
     want_failures = set(want["failures"])
     named = {n for n, _sev in want_failures}
     for gid in want_groups:
+        if gid not in manifest.groups:
+            # U1 第四轮修复 FH（审核 D 的 D1-S1）：样本表写的组在清单里没有了（组拆过），报问题，不抛异常（原来 KeyError 让整个样本记成
+            # 「出错」，后面的不变式都没跑）
+            problems.append(f"样本表的组 {gid} 不在清单里（清单的组改过，样本表要跟着改）")
+            continue
         for member in manifest.groups[gid].members:
             if member not in named:
                 want_failures.add((member, "group"))
@@ -315,16 +327,30 @@ def write_candidate_run(folder, manifest, manifest_hash, sha1, label, items=None
     return Path(folder)
 
 
-def find_insn(image, manifest, report, iid, want_ok=True, ctx=None):
+def find_insn(image, manifest, report, iid, want_ok=True, ctx=None, kinds=(), only=None):
     """在这一项关联到的函数里找一条按 confirm.check_insn 带着它的值的指令（want_ok=False 时找一条内存操作数位移等于值、但
-    check_insn 不认的指令，给 SIZE 项的反例用）。返回 (rva, 指令文本, 函数入口) 或 None。"""
+    check_insn 不认的指令，给 SIZE 项的反例用）。kinds 是这一项要确认的原因（同组升级时按 disasm_scope 去掉依据所在的函数和
+    命中范围，U1 第四轮修复 FH）；only 给了时只在这个函数里找。返回 (rva, 指令文本, 函数入口) 或 None。"""
     ctx = ctx or confirm_mod._context(report, manifest, image, None, None)
     item = manifest.items[iid]
-    for entry in sorted(ctx["funcs"](iid)):
+    cands = ctx["width"](iid)
+    if cands is not None:
+        # 宽度项（U1 第四轮修复续 FJ）：只认字段自己的运行时依据那条指令，访问宽度等于值
+        for rva, c in sorted(cands.items()):
+            if (c["size"] == item.value) == want_ok and (only is None or c["function"] == only):
+                return rva, c["insn"], c["function"]
+        return None
+    funcs, avoid, _note = ctx["scope"](iid, kinds)
+    width = ctx["widths"].get(iid)
+    for entry in sorted(funcs):
+        if only is not None and entry != only:
+            continue
         _ranges, insns, frame = ctx["dis"].function(entry)
         for rva in sorted(insns):
             ins = insns[rva]
-            ok = confirm_mod.check_insn(item, ins, frame) is None
+            if any(b < rva + ins.size and rva < e for b, e in avoid):
+                continue
+            ok = confirm_mod.check_insn(item, ins, frame, width) is None
             if want_ok and ok:
                 return rva, f"{ins.mnemonic} {ins.op_str}", entry
             if not want_ok and not ok and ins.mnemonic != "lea" and any(
@@ -335,13 +361,26 @@ def find_insn(image, manifest, report, iid, want_ok=True, ctx=None):
     return None
 
 
+def find_shape(image, ctx, funcs, pred):
+    """在这些函数里找第一条满足 pred(ins, frame) 的指令：(rva, 指令, frame) 或 None（给 check_insn 的反例找形状）。"""
+    for entry in sorted(funcs):
+        _ranges, insns, frame = ctx["dis"].function(entry)
+        for rva in sorted(insns):
+            if pred(insns[rva], frame):
+                return rva, insns[rva], frame
+    return None
+
+
 def fill_confirm(data, manifest, report, image, logs, sha1, label, manifest_hash):
     """按模板填一份能通过的确认清单（测试用）：覆盖表里有强检查的项写进一份 batch（夹具的候选运行目录，items ["*"]），只能反汇编
-    复核的项在关联的函数里找一条带着值的指令，清单允许人工声明的项写理由。返回 (清单, 夹具目录, 各方式的项数)。"""
+    复核的项在关联的函数里找一条带着值的指令（宽度项用字段自己的依据那条指令），原型项用 proto，清单允许人工声明的项按模板的
+    attest_groups 写成成批的人工声明（U1 第四轮修复续 FJ，每个结构或组一份 batch、一段理由）。返回 (清单, 夹具目录, 各方式的项数)；
+    counts["attest_batches"] 是成批声明的份数。"""
     filled = json.loads(json.dumps(data))
     run_dir = write_candidate_run(logs / "candidate_run", manifest, manifest_hash, sha1, label)
     filled["batches"] = [{"method": "run", "evidence": str(run_dir), "items": ["*"]}]
-    dump_lines, counts = [], {"run": 0, "disasm": 0, "attest": 0, "none": []}
+    dump_lines, counts = [], {"run": 0, "disasm": 0, "proto": 0, "attest": 0, "none": [], "attest_batches": 0}
+    attest_items = []
     ctx = confirm_mod._context(report, manifest, image, None, None)
     for iid, entry in filled["items"].items():
         if "verified_value" in entry:
@@ -351,18 +390,26 @@ def fill_confirm(data, manifest, report, image, logs, sha1, label, manifest_hash
             counts["run"] += 1
             continue
         if "disasm" in entry["can"]:
-            hit = find_insn(image, manifest, report, iid, ctx=ctx)
+            hit = find_insn(image, manifest, report, iid, ctx=ctx, kinds=entry.get("kinds", ()))
             if hit:
                 rva, text, func = hit
                 dump_lines.append(f"{rva:X}  {text}    ; 函数 {func:X}（{iid}）")
                 entry.update(method="disasm", evidence=str(logs / "disasm.txt"), insns=[f"{rva:X}"])
                 counts["disasm"] += 1
                 continue
+        if "proto" in entry["can"]:
+            entry.update(method="proto")
+            counts["proto"] += 1
+            continue
         if "attest" in entry["can"]:
-            entry.update(method="attest", reason=f"selftest 夹具：模拟确认人核实过 {iid}（{entry['can']['attest'][:20]}…）")
+            attest_items.append(iid)
             counts["attest"] += 1
             continue
         counts["none"].append(iid)
+    for unit, members in sorted(confirm_mod.attest_suggestions(manifest, attest_items).items()):
+        filled["batches"].append({"method": "attest", "items": members,
+                                  "reason": f"selftest 夹具：模拟确认人按 {unit} 一起核实过这 {len(members)} 项（只读，错了只影响脚本拿到的值）"})
+        counts["attest_batches"] += 1
     (logs / "disasm.txt").write_text("\n".join(dump_lines) + "\n", encoding="utf-8")
     return filled, run_dir, counts
 
@@ -425,23 +472,101 @@ def confirm_negatives(filled, manifest, report, image, logs, sha1, label, manife
                "verdict": "fail"}
         f.write(f"[12:58:00.000] [INFO] LAYOUT-RECORD {json.dumps(rec, ensure_ascii=False)}\n")
     out.append(("候选运行里 RUNTIME 项的余量检查不通过", variant(batch_dir(extra)), "这个版本不能接受"))
-    weak = [i for i, e in filled["items"].items() if e.get("method") == "attest" and i.startswith("Proto")]
+    from . import records as records_mod  # noqa: PLC0415
+    attest_batches = [(n, b) for n, b in enumerate(filled["batches"]) if b.get("method") == "attest"]
+    batched = {i: n for n, b in attest_batches for i in b["items"]}
+    weak = [i for i in sorted(batched) if any(c.item == i and c.strength == "weak" for c in records_mod.COVERAGE)]
     if weak:
+        weak_dir = write_candidate_run(logs / "weak", manifest, manifest_hash, sha1, label)
+
         def weak_run(d):
-            d["items"][weak[0]].update(method="run", evidence=str(write_candidate_run(logs / "weak", manifest, manifest_hash, sha1, label)),
-                                       reason="")
+            # 逐项写的方式先试；它不通过时 accept 还会去试 batch，所以这里把它从成批声明里拿掉
+            d["items"][weak[0]].update(method="run", evidence=str(weak_dir), reason="")
+            b = d["batches"][batched[weak[0]]]
+            b["items"] = [x for x in b["items"] if x != weak[0]]
+            if not b["items"]:
+                d["batches"].pop(batched[weak[0]])
         out.append((f"{weak[0]} 只有弱检查，写成 run", variant(weak_run), "弱检查"))
-        copied = manifest.items[weak[0]].attest
+    if attest_batches:
+        n0, b0 = max(attest_batches, key=lambda nb: len(nb[1]["items"]))
+        copied = manifest.items[b0["items"][0]].attest
 
         def attest_copy(d):
-            d["items"][weak[0]]["reason"] = copied
-        out.append(("人工声明的理由照抄清单的说明", variant(attest_copy), "照抄"))
+            d["batches"][n0]["reason"] = copied
+        out.append(("成批人工声明的理由照抄清单的说明", variant(attest_copy), "照抄"))
+
+        def attest_short(d):
+            d["batches"][n0]["reason"] = "看过"
+        out.append(("成批人工声明没写理由", variant(attest_short), "写明核实了什么"))
+
+        def attest_wild(d):
+            d["batches"][n0]["items"] = [b0["items"][0].split("_")[0] + "_*"]
+        out.append(("成批人工声明用通配（U1 第四轮修复续 FJ：要逐项写名字）", variant(attest_wild), "不认通配"))
+        others = [b for _n, b in attest_batches if b is not b0]
+        if others:
+            def attest_cross(d):
+                d["batches"][n0]["items"] = list(b0["items"]) + [others[0]["items"][0]]
+            out.append((f"成批人工声明跨两个结构（{b0['items'][0]} 和 {others[0]['items'][0]}）", variant(attest_cross), "不在同一个结构或组里"))
+
+        def attest_not_allowed_batch(d):
+            d["batches"][n0]["items"] = list(b0["items"]) + ["UgcPath"]
+        out.append(("成批人工声明夹带没有 DD_ATTEST 的 UgcPath", variant(attest_not_allowed_batch), "不能成批声明"))
+
+    # 审核 D 的 D1-B1：同一个目录被 batch 用来确认别的项，这一项自己有不通过的记录，改用 disasm、attest 确认也不行
+    def fail_dir(name, iid):
+        return write_candidate_run(logs / name, manifest, manifest_hash, sha1, label,
+                                   mutate=lambda d: {**d, "verdict": "fail", "observed": "夹具：不通过"} if d["item"] == iid else d)
+    by_disasm = next((i for i, e in sorted(filled["items"].items()) if e.get("method") == "disasm"
+                      and any(c.item == i for c in records_mod.COVERAGE)), None)
+    if by_disasm:
+        fd = fail_dir("fail_disasm", by_disasm)
+        out.append((f"{by_disasm} 在 batch 用的目录里有不通过的记录，自己写成 disasm（审核 D 的 D1-B1）", variant(batch_dir(fd)),
+                    "不能用任何方式确认"))
+    by_attest = next((i for i in sorted(batched) if any(c.item == i for c in records_mod.COVERAGE)), None)
+    if by_attest:
+        fa = fail_dir("fail_attest", by_attest)
+        out.append((f"{by_attest} 在 batch 用的目录里有不通过的记录，自己写成 attest（审核 D 的 D1-B1）", variant(batch_dir(fa)),
+                    "不能用任何方式确认"))
+    by_proto = next((i for i, e in sorted(filled["items"].items()) if e.get("method") == "proto"
+                     and any(c.item == i for c in records_mod.COVERAGE)), None)
+    if by_proto:
+        fp = fail_dir("fail_proto", by_proto)
+        out.append((f"{by_proto} 在 batch 用的目录里有不通过的记录，自己写成 proto（审核 D 的 D1-B1）", variant(batch_dir(fp)),
+                    "不能用任何方式确认"))
+    # 审核 D 的 D1-S3：同组升级的项引用它自己依据命中的那条指令
+    grouped_disasm = [i for i, e in sorted(filled["items"].items()) if e.get("method") == "disasm" and set(e.get("kinds", [])) & {"group", "unconfirmed"}
+                      and manifest.items[i].evidence]
+    for iid in grouped_disasm[:1]:
+        ev = report.get("layout", {}).get(iid, {}).get("evidence", [{}])[0]
+        if ev.get("hit") is not None:
+            ctx = confirm_mod._context(report, manifest, image, None, None)
+            func = image.enclosing_function(ev["hit"])
+            _rg, insns, _frame = ctx["dis"].function(func) if func else ([], {}, False)
+            at = max((a for a in insns if a <= ev["hit"]), default=None)
+            if at is not None:
+                own = logs / "disasm_own.txt"
+                own.write_text(f"{at:X}  {insns[at].mnemonic} {insns[at].op_str}\n", encoding="utf-8")
+
+                def own_hit(d, iid=iid, at=at, own=own):
+                    d["items"][iid].update(evidence=str(own), insns=[f"{at:X}"])
+                out.append((f"同组升级的 {iid} 引用它自己依据命中的那条指令 {at:X}（审核 D 的 D1-S3）", variant(own_hit), "依据"))
+    # 审核 D 的 D1-N5：证据文件里只有这个 RVA，没有指令
+    some = next((i for i, e in sorted(filled["items"].items()) if e.get("method") == "disasm"), None)
+    if some:
+        bare = logs / "disasm_bare.txt"
+        bare.write_text(f"见 {filled['items'][some]['insns'][0]}\n", encoding="utf-8")
+
+        def bare_evidence(d):
+            d["items"][some]["evidence"] = str(bare)
+        out.append((f"{some} 的证据文件只有 RVA、没有指令（审核 D 的 D1-N5）", variant(bare_evidence), "同时写着"))
 
     def attest_not_allowed(d):
         d["items"]["UgcPath"].update(method="attest", reason="selftest：没有 DD_ATTEST 的项写人工声明")
         d["batches"] = []
     out.append(("清单没有允许人工声明的项写 attest", variant(attest_not_allowed), "不能人工声明"))
-    disasm_items = [i for i, e in filled["items"].items() if e.get("method") == "disasm"]
+    # 指令中间、无关函数的反例用按立即数、位移核对的项（宽度项只认字段自己的依据那条指令，另有自己的反例，在 step_confirm）
+    disasm_items = [i for i, e in sorted(filled["items"].items()) if e.get("method") == "disasm"
+                    and not confirm_mod.is_width_item(manifest, manifest.items[i])]
     if disasm_items:
         iid = disasm_items[0]
         rva = int(filled["items"][iid]["insns"][0], 16)
@@ -459,7 +584,7 @@ def confirm_negatives(filled, manifest, report, image, logs, sha1, label, manife
             def unrelated(d):
                 d["items"][iid].update(evidence=str(dump2), insns=[f"{far[0]:X}"])
             out.append((f"{iid} 的反汇编复核引用无关函数里位移相同的指令（审核 C 阻断 1）", variant(unrelated), "不在清单把"))
-    grouped = [i for i in disasm_items if "verified_value" in filled["items"][i]]
+    grouped = [i for i, e in sorted(filled["items"].items()) if e.get("method") == "disasm" and "verified_value" in e]
     if grouped:
         def no_verified(d):
             d["items"][grouped[0]]["verified_value"] = ""
@@ -507,12 +632,29 @@ def _unrelated_insn(image, manifest, report, iid):
 
 
 def _ddcore_hash(tree):
-    """副本里构建 DDCore 时编进去的清单哈希：core/xmake.lua 的 on_load 写的 manifest_hash_input.bin 的 sha256。"""
+    """副本里构建 DDCore 时编进去的清单哈希：xmake/native.lua 的 dd.manifest_hash 规则（U1 第四轮修复 FG 从 core/xmake.lua 的 on_load
+    挪过去）写的 manifest_hash_input.bin 的 sha256，文件仍在 DDCore 的 autogendir。"""
     files = sorted((tree / "build").rglob("manifest_hash_input.bin"), key=lambda p: p.stat().st_mtime)
     return hashlib.sha256(files[-1].read_bytes()).hexdigest() if files else None
 
 
+def _dump(path, data):
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
+
+
 def step_roundtrip(step, out_dir, args):
+    """往返（见文件开头）。U1 第四轮修复续 FJ 起往返不再改覆盖表（原来在本进程给位置型项加模拟的运行检查），这里照旧在跑完后恢复，
+    防止中途出错留下改动。"""
+    from . import records as records_mod  # noqa: PLC0415
+    saved = records_mod.COVERAGE
+    try:
+        _step_roundtrip(step, out_dir, args)
+    finally:
+        records_mod.COVERAGE = saved
+
+
+def _step_roundtrip(step, out_dir, args):
     import io
     name = args.roundtrip_sample
     sample = next(s for s in mutants_mod.SAMPLES if s.name == name)
@@ -597,8 +739,26 @@ def step_roundtrip(step, out_dir, args):
     if not refused:
         step.fail("accept 不带 --confirm 时应当拒绝、不改副本")
     template = work / "confirm_template.json"
+    # U1 第四轮修复续 FJ：不再在进程里模拟运行检查。FI 补了位置型 Inst* 的区分检查、宽度改成 RUNTIME 或护栏，只读字段由清单的
+    # DD_ATTEST 允许人工声明（等用户审定），会影响写的四个宽度项用反汇编复核的宽度核对。模板里每一项都要有能用的方式，而且能
+    # 填出来：有强检查的用夹具的候选运行记录（照覆盖表，含 FI 的新检查），反汇编复核在关联函数里找指令，人工声明按结构、组成批写。
+    # 唯一的例外是交主线的 PENDING_ATTEST（近邻错值规则让 EffectNameCap 的反汇编复核不算确认，它只读、清单还没有 DD_ATTEST）：
+    # 先断言没有方式的项正好是它们，再在副本里给它们加 DD_ATTEST（模拟主线的决定）
+    code_p, text_p = accept(confirm_template=str(work / "confirm_template_pre.json"))
+    pre = json.loads((work / "confirm_template_pre.json").read_text(encoding="utf-8")) if (work / "confirm_template_pre.json").is_file() else {"items": {}}
+    pre_stuck = sorted(i for i, e in pre["items"].items() if "注意" in e.get("can", {}))
+    step.log(f"确认清单模板（加 PENDING_ATTEST 之前）：退出码 {code_p}，没有任何确认方式的 {pre_stuck}（预期正好是交主线的 {sorted(PENDING_ATTEST)}）")
+    step.data["pending_attest"] = {"stuck_before": pre_stuck, "expected": sorted(PENDING_ATTEST)}
+    if set(pre_stuck) != set(PENDING_ATTEST):
+        step.fail(f"没有确认方式的项应当正好是交主线的 {sorted(PENDING_ATTEST)}，实际 {pre_stuck}")
+    pending = [i for i in sorted(PENDING_ATTEST) if i in pre_stuck]
+    if pending:
+        with tree_layout.open("a", encoding="utf-8", newline="") as f:
+            f.write("\n// selftest 往返：模拟主线给交主线的项加人工声明（U1 第四轮修复续 FJ，docs/u1/fj-report.md）\n"
+                    + "".join(f'DD_ATTEST({i}, "selftest 往返：{PENDING_ATTEST[i]}")\n' for i in pending))
+    tool_hash = confirm_mod.manifest_sha256(tree_sigs, tree_layout)
     code_t, text_t = accept(confirm_template=str(template))
-    (work / "accept_template.txt").write_text(text_t, encoding="utf-8")
+    (work / "accept_template.txt").write_text(text_p + "\n----\n" + text_t, encoding="utf-8")
     data = json.loads(template.read_text(encoding="utf-8")) if template.is_file() else {"items": {}, "manifest_sha256": None}
     tree_manifest = manifest_mod.load(str(tree_sigs), str(tree_layout))
     nones = sorted(i for i, it in tree_manifest.items.items() if it.check == "NONE")
@@ -606,28 +766,37 @@ def step_roundtrip(step, out_dir, args):
     grouped = sorted(i for i, e in data["items"].items() if "group" in e.get("kinds", []))
     stuck = sorted(i for i, e in data["items"].items() if "注意" in e.get("can", {}))
     # struct_shift apply 之后和基线比：Instance 组、GroupEntry 组的值变了，BuffGroupAdd 的特征码重新生成过；别的组不该触发。
-    # U1 修复 FC：Instance 组里只有位置型依据的 RUNTIME 项（DD_POSITIONAL）也要确认（审核 B 的阻断 2、应修 5）
-    want_grouped = {"InstStat", "InstScalarSize", "InstFlagSize", "GameTextCap", "BuffEntryGuid", "BuffGuidSize",
-                    "ProtoBuffGroupAdd"} | {i for i in tree_manifest.positional if i.startswith("Inst")}
+    # U1 修复 FC：Instance 组里只有位置型依据的 RUNTIME 项（DD_POSITIONAL）也要确认（审核 B 的阻断 2、应修 5）。U1 第四轮修复续 FJ：
+    # InstScalarSize、InstFlagSize、GameTextCap 改成了 RUNTIME（FI），不再跟着同组升级
+    want_grouped = {"InstStat", "BuffEntryGuid", "BuffGuidSize", "ProtoBuffGroupAdd"} | {i for i in tree_manifest.positional if i.startswith("Inst")}
+    by_can = {}
+    for i, e in data["items"].items():
+        by_can.setdefault(" 或 ".join(sorted(k for k in e.get("can", {}) if k != "注意")) or "一种都没有", []).append(i)
     step.log(f"确认清单模板：{len(data['items'])} 项（NONE {len(nones)} 个，缺 {len(missing_none)}；带同组原因的 {len(grouped)} 个："
-             f"{', '.join(grouped[:10])}{' …' if len(grouped) > 10 else ''}；没有能用的核实方式的 {len(stuck)} 个）；模板的清单哈希 "
-             f"{'等于' if data['manifest_sha256'] == tool_hash else '不等于'}编进 DDCore 的")
-    step.data["confirm_template"] = {"items": len(data["items"]), "missing_none": missing_none, "grouped": grouped, "stuck": stuck}
+             f"{', '.join(grouped[:10])}{' …' if len(grouped) > 10 else ''}；没有能用的核实方式的 {len(stuck)} 个{(' ' + str(stuck)) if stuck else ''}）；"
+             f"能用的方式：{'；'.join(f'{k} {len(v)}' for k, v in sorted(by_can.items()))}；模板的清单哈希 "
+             f"{'等于' if data['manifest_sha256'] == tool_hash else '不等于'}工具算的（加了 {len(pending)} 行 DD_ATTEST 以后）")
+    step.data["confirm_template"] = {"items": len(data["items"]), "missing_none": missing_none, "grouped": grouped, "stuck": stuck,
+                                     "by_can": {k: len(v) for k, v in by_can.items()}, "exit": code_t}
     if code_t != 0 or missing_none or want_grouped != set(grouped) or stuck or data["manifest_sha256"] != tool_hash:
         step.fail(f"确认清单模板不对：退出码 {code_t}，缺 NONE 项 {missing_none[:5]}，同组升级的项缺 "
-                  f"{sorted(want_grouped - set(grouped))}、多出 {sorted(set(grouped) - want_grouped)}，没有核实方式的 {stuck[:5]}")
+                  f"{sorted(want_grouped - set(grouped))}、多出 {sorted(set(grouped) - want_grouped)}，没有核实方式的 {stuck[:8]}")
     # 确认清单（U1 修复 FF，审核 C 的阻断 1）：夹具的候选运行记录（照覆盖表，每个检查一条），只能反汇编复核的项在关联函数里找指令，
-    # 清单允许人工声明的项写理由。先查各种空洞、对不上的确认都被拒绝（直接调 confirm.check，副本不变），再填对、接受
+    # 清单允许人工声明的项按结构、组成批写理由。先查各种空洞、对不上的确认都被拒绝（直接调 confirm.check，副本不变），再填对、接受
     logs = work / "fixture_logs"
     image = Image(str(exe))
     gate_report = verify_mod.verify_exe(str(exe), tree_manifest, [baseline_mod.load(p) for p in sorted((tree / "tools" / "baseline").glob("*.json"))],
                                         verify_mod.SECTIONS, sigs_mod.foreign_patches())
     _b, _r, confirm_set = repair_mod.accept_gate(gate_report, tree_manifest)
     filled_data, run_dir, counts = fill_confirm(data, tree_manifest, gate_report, image, logs, sha1, label, tool_hash)
-    step.log(f"填确认清单：运行记录 {counts['run']} 项（一份 batch，夹具 {run_dir.name}）、反汇编复核 {counts['disasm']} 项、"
-             f"人工声明 {counts['attest']} 项；没法填的 {counts['none']}")
+    width_items = sorted(i for i, e in filled_data["items"].items() if e.get("method") == "disasm"
+                         and confirm_mod.is_width_item(tree_manifest, tree_manifest.items[i]))
+    step.log(f"填确认清单：运行记录 {counts['run']} 项（一份 batch，夹具 {run_dir.name}）、反汇编复核 {counts['disasm']} 项（其中宽度核对 "
+             f"{len(width_items)} 项：{', '.join(width_items)}）、原型检查 {counts['proto']} 项、人工声明 {counts['attest']} 项（成批 "
+             f"{counts['attest_batches']} 份）；没法填的 {counts['none']}")
+    step.data["fill"] = {k: v for k, v in counts.items()} | {"width": width_items}
     if counts["none"]:
-        step.fail(f"这些项没法填：{counts['none']}")
+        step.fail(f"这些项没法填（没有能用的方式，或者模板说能反汇编复核、关联函数里却找不到合格的指令）：{counts['none']}")
     neg_results = []
     for what, bad, expect in confirm_negatives(filled_data, tree_manifest, gate_report, image, logs, sha1, label, tool_hash):
         path = work / f"confirm_bad_{len(neg_results)}.json"
@@ -667,10 +836,13 @@ def step_roundtrip(step, out_dir, args):
         and conf.get("stdin_is_terminal") is False and rec_data.get("manifest_sha256_confirmed") == tool_hash \
         and rec_data.get("manifest_sha256") == after_hash and after_hash != tool_hash and rec_data.get("candidate_converted") is True \
         and len(rec_data.get("items", {})) == len(data["items"]) and len(rec_data.get("attested", {})) == counts["attest"] \
-        and all(e.get("evidence") or e.get("method") == "attest" for e in rec_data.get("items", {}).values())
+        and rec_data.get("attest_declarations") == counts["attest_batches"] \
+        and all(a.get("via", "").startswith("batches[") for a in rec_data.get("attested", {}).values()) \
+        and all(e.get("evidence") or e.get("method") in ("attest", "proto") for e in rec_data.get("items", {}).values())
     step.log(f"accept（输入 yes）：退出码 {code}；候选记录{'原地换成' if in_place else '没有换成'} DD_KNOWN_BUILD（第 {cand_lineno} 行），基线 "
              f"{new_baseline.name} {'已生成' if ok_baseline else '没有生成'}；确认记录{'齐全' if ok_record else '缺字段或不对'}（确认人 "
-             f"{conf.get('by')}，交互 {conf.get('interactive')}，终端 {conf.get('stdin_is_terminal')}，人工声明 {len(rec_data.get('attested', {}))} 项，"
+             f"{conf.get('by')}，交互 {conf.get('interactive')}，终端 {conf.get('stdin_is_terminal')}，人工声明 {len(rec_data.get('attested', {}))} 项、"
+             f"{rec_data.get('attest_declarations')} 条声明，"
              f"清单哈希 确认时 {str(rec_data.get('manifest_sha256_confirmed'))[:12]}… → 接受后 {str(rec_data.get('manifest_sha256'))[:12]}…）")
     if code != 0 or not in_place or not ok_baseline or not ok_record:
         step.fail("accept 往返没有按预期更新（候选记录原地转换、基线、确认记录的确认人、交互、两个清单哈希、人工声明）")
@@ -688,10 +860,55 @@ def step_roundtrip(step, out_dir, args):
     buf = io.StringIO()
     audit_again = confirm_mod.audit(record, tree_sigs, tree_layout, buf)
     (work / "audit.txt").write_text(buf.getvalue(), encoding="utf-8")
+    # 审核 D 的 D1-N1：证据目录不在时不能报「对得上」、退出码 0
+    moved = run_dir.with_name(run_dir.name + "_moved")
+    shutil.rmtree(moved, ignore_errors=True)
+    run_dir.rename(moved)
+    buf_gone = io.StringIO()
+    audit_gone = confirm_mod.audit(record, tree_sigs, tree_layout, buf_gone)
+    moved.rename(run_dir)
+    # 审核 D 的 D1-B1：用到的目录里有一项不通过的记录（不管它是怎么确认的），audit 报出来
+    core_log = run_dir / "DDCore.log"
+    saved_core = core_log.read_bytes()
+    from . import records as records_mod  # noqa: PLC0415
+    victim_item = next((i for i, r in sorted(rec_data.get("items", {}).items()) if r.get("method") in ("disasm", "attest", "proto")
+                        and any(c.item == i and c.source == "DDCore" for c in records_mod.COVERAGE)), None)
+    audit_fail_text = ""
+    if victim_item:
+        cov = next(c for c in records_mod.COVERAGE if c.item == victim_item and c.source == "DDCore")
+        failrec = {"v": 1, "run": "20261125-120000-4242", "exe_sha1": sha1, "manifest_sha256": tool_hash, "mode": "candidate", "label": label,
+                   "source": "DDCore", "scene": cov.scene, "item": victim_item, "value": tree_manifest.items[victim_item].value, "check": cov.check,
+                   "observed": "selftest：不通过", "verdict": "fail"}
+        core_log.write_bytes(saved_core + f"[12:59:59.000] [INFO] LAYOUT-RECORD {json.dumps(failrec, ensure_ascii=False)}\n".encode("utf-8"))
+        buf_fail = io.StringIO()
+        confirm_mod.audit(record, tree_sigs, tree_layout, buf_fail)
+        audit_fail_text = buf_fail.getvalue()
+        core_log.write_bytes(saved_core)
+    # 审核 D 的 D1-N2：记录和清单一起改（加一行别的 SHA1 的 DD_KNOWN_BUILD，补进 accept_edit、换掉 manifest_sha256）
+    tampered = json.loads(record.read_text(encoding="utf-8"))
+    sig_now = tree_sigs.read_text(encoding="utf-8")
+    extra_line = f'DD_KNOWN_BUILD("{"b" * 40}", "{label}_x")'
+    lines_now = sig_now.split("\n")
+    at = next(i for i, ln in enumerate(lines_now) if ln.strip() == known_line)
+    forged_sigs = work / "forged_signatures.inc"
+    forged_sigs.write_text("\n".join(lines_now[:at + 1] + [extra_line] + lines_now[at + 1:]), encoding="utf-8")
+    for e in tampered.get("accept_edit", []):
+        if known_line in e.get("after", []):
+            e["after"] = e["after"] + [extra_line]
+    tampered["manifest_sha256"] = confirm_mod.manifest_sha256_text(forged_sigs.read_text(encoding="utf-8"), tree_layout.read_text(encoding="utf-8"))
+    forged_record = work / "forged_record.json"
+    forged_record.write_text(json.dumps(tampered, ensure_ascii=False, indent=1), encoding="utf-8")
+    buf_forged = io.StringIO()
+    audit_forged = confirm_mod.audit(forged_record, forged_sigs, tree_layout, buf_forged)
+    (work / "audit.txt").write_text(buf.getvalue() + "\n---- 证据目录不在\n" + buf_gone.getvalue() + "\n---- 加了不通过的记录\n"
+                                    + audit_fail_text + "\n---- 记录和清单一起改\n" + buf_forged.getvalue(), encoding="utf-8")
+    fail_seen = (not victim_item) or ("不通过的记录" in audit_fail_text and "退出码 1" in audit_fail_text)
     step.log(f"audit：对得上时退出码 {0 if audit_ok else 1}；证据文件改过时 {audit_tamper}；清单在 accept 之后改过时 {audit_later}；"
-             f"复原后 {audit_again}")
-    if not audit_ok or audit_tamper != 1 or audit_later != 1 or audit_again != 0:
-        step.fail("audit 应当在对得上时退出码 0、证据或清单改过时 1")
+             f"复原后 {audit_again}；证据目录不在时 {audit_gone}（审核 D 的 D1-N1，应为 3）；{victim_item} 在用到的目录里不通过时"
+             f"{'报出' if fail_seen else '没报出'}（D1-B1）；accept_edit 加了别的 SHA1 时 {audit_forged}（D1-N2，应为 1）")
+    if not audit_ok or audit_tamper != 1 or audit_later != 1 or audit_again != 0 or audit_gone != 3 or not fail_seen \
+            or audit_forged != 1 or "加了不是" not in buf_forged.getvalue():
+        step.fail("audit 应当在对得上时退出码 0、证据或清单改过时 1、证据不在时 3、用到的目录里有不通过的记录时 1、accept_edit 改了别的行时 1")
     tree_manifest = manifest_mod.load(str(tree_sigs), str(tree_layout))
     tree_baselines = [baseline_mod.load(p) for p in sorted((tree / "tools" / "baseline").glob("*.json"))]
     again = verify_mod.verify_exe(str(exe), tree_manifest, tree_baselines, verify_mod.SECTIONS, sigs_mod.foreign_patches())
@@ -711,16 +928,29 @@ def step_roundtrip(step, out_dir, args):
 
 def step_confirm(step, out_dir, args):
     """确认机制的单元级检查，在 Steam 版和仓库的清单上跑（不写仓库）：
-    1. 反汇编复核：关联函数里带着值的指令通过；指令中间、无关函数里位移相同的指令、没有表项的地方（审核 C 的 0x1000/1001/1002）、
-       原型项、没有关联函数的项、SIZE 项的 [基址+大小] 内存访问都不通过；
+    1. 反汇编复核：关联函数里真的读写这个字段的指令通过（InstAmount：复制构造里按 4 字节读写 +0x48）；指令中间、无关函数里位移
+       相同的指令、没有表项的地方（审核 C 的 0x1000/1001/1002）、原型项、没有关联函数的项、SIZE 项的 [基址+大小] 内存访问都不通过；
+       U1 第四轮修复 FH（审核 D 的 D1-S2、D1-S3、D1-N4、D1-N5）：call [reg+X]、nop、带索引的操作数、宽度不对的访问、目的在栈上的立即数、
+       [rsp+X]、帧指针 [rbp+X] 都不通过；值是 0、1、4、8 的项不能用反汇编复核；同组升级时不认依据所在函数里的指令；证据文件要有一行
+       同时写着 RVA 和指令；
     2. result_tail_flag（审核 C 的阻断 2）：EffectApplyResultSize 关联的函数里，没有一条指令能给出 0x20 这个大小；
     3. 运行记录：正确的夹具通过；审核 C 的空洞形状（未知版本自检日志、旧运行混进来、别的 exe、清单哈希不对、只有弱检查）不通过；
-       guest 上有 u1fd-unknown-noshield 的真实日志时，它对任何一项都不通过；有 FE 的 u1fe-candidate 时，按 FE 的清单副本正向确认
-       菜单层面的 18 项；
+       审核 D：范围检查（float_range）和原型项的运行检查是弱的、带 also 的检查缺了 also 不算、插件记录没有自己的清单哈希整个目录不算、
+       combat.cpp 写的 guid_counter_u32 在覆盖表里；guest 上有 u1fd-unknown-noshield 的真实日志时，它对任何一项都不通过；有 FI 的
+       u1fi-candidate 时（FJ 起；FG 的 u1fg-candidate 一项也不确认），按现在的清单正向确认菜单层面的项（candidate_check 的 menu 范围），按 FE 的清单副本一项也不确认；
     4. 人工声明只限 DD_ATTEST 的项，理由不能照抄；
-    5. accept 在仓库的主清单上不能 --yes（accept 是用户的步骤）；
-    6. accept 的逐行改动能还原确认时的清单（undo_edits），候选记录换成 DD_KNOWN_BUILD 时清单哈希变、还原后等于原来的。"""
+    5. 原型检查（proto）：DD_PROTO 的原型通过，去掉最后一个参数的原型不通过（函数用到了它），ProtoStdFuncDoCall 不适用；
+    6. accept 在仓库的主清单上不能 --yes（accept 是用户的步骤）：不带 --tree、--tree 指向仓库、--sigs/--layout 指向主清单都拒绝
+       （审核 D 的 D1-S6）；插件的 --sigs 不带 --out 拒绝（D1-S7）；
+    7. accept 的逐行改动能还原确认时的清单（undo_edits），候选记录换成 DD_KNOWN_BUILD 时清单哈希变、还原后等于原来的；
+    8. 覆盖表和源码的双向核对（审核 D 的 D2-B1）通过；去掉 guid_counter_u32、加一条没人写的检查时都报出来；
+    U1 第四轮修复续 FJ：宽度核对（四个宽度项的正例，值换成 2/4/8、依据以外的同位移访问的反例）、近邻错值规则（EffectNameCap、
+    审核 D 的 ClassIdCap 换成 0x48）、EffectReadSize 的反汇编复核、成批人工声明的正反例和声明条数、FI 的候选运行 u1fi-candidate
+    正向确认菜单范围的 8 项；
+    9. BuildNumberCall 的位置核对收窄：真实的（.rdata、特征码自己的同一性依据）对上，.text 的空隙、可写数据节、清单项的依据、
+       要读值的依据都是无法确认。"""
     import io
+    import types
     work = out_dir / "confirm"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
@@ -732,11 +962,17 @@ def step_confirm(step, out_dir, args):
     ctx = confirm_mod._context(report, manifest, steam, manifest_mod.SIGS_FILE, manifest_mod.LAYOUT_FILE)
     digest = ctx["digest"]
 
-    def dis(iid, rvas, text=None):
+    def dis(iid, rvas, text=None, kinds=()):
         dump = work / f"disasm_{iid}.txt"
-        dump.write_text(text or "".join(f"{r:X}\n" for r in rvas), encoding="utf-8")
+        if text is None:
+            lines = []
+            for r in rvas:
+                ins = next(ctx["cs"].disasm(steam.bytes_at(r, 16), r), None)
+                lines.append(f"{r:X}  {ins.mnemonic} {ins.op_str}" if ins else f"{r:X}")
+            text = "\n".join(lines) + "\n"
+        dump.write_text(text, encoding="utf-8")
         why, _rec = confirm_mod.check_source({"method": "disasm", "evidence": str(dump), "insns": [f"{r:X}" for r in rvas]},
-                                            manifest.items[iid], ctx)
+                                            manifest.items[iid], ctx, kinds)
         return why
 
     results = []
@@ -748,22 +984,144 @@ def step_confirm(step, out_dir, args):
         if not good:
             step.fail(what)
 
+    def fake(iid_type, value, iid="Fake"):
+        return types.SimpleNamespace(id=iid, type=iid_type, value=value)
+
     # 1. 反汇编复核
-    hit = find_insn(steam, manifest, report, "InstAmount", ctx=ctx)
-    expect("InstAmount 在复制构造里读 +0x48 的指令", dis("InstAmount", [hit[0]]) if hit else "没找到", None)
-    if hit:
-        expect("同一条指令的下一个字节（指令中间）", dis("InstAmount", [hit[0] + 1]), "不是一条指令的开头")
+    # 正例：关联函数里真的读写这个字段的指令（审核 D 的 D1-S2：原来的正例是 479CD0 里和 'corpse' 比字符串的循环）。按 check_insn
+    # 的新规则（不带索引、宽度等于 DD_FIELDS 登记的）在几个 NONE 项里找第一条，打印出来
+    pos = None
+    for iid in sorted(i for i, it in manifest.items.items() if it.check == "NONE" and it.type in ("OFFSET", "SIZE")):
+        if confirm_mod.disasm_allowed(manifest.items[iid], ctx["funcs"](iid)) is not None or ctx["ambiguity"](manifest.items[iid]) \
+                or ctx["width"](iid) is not None:
+            continue
+        got = find_insn(steam, manifest, report, iid, ctx=ctx)
+        if got and (manifest.items[iid].type == "SIZE" or "+ r" not in got[1]):
+            pos = (iid, got)
+            break
+    expect(f"正例：{pos[0]} 在关联函数 {pos[1][2]:X} 里的 {pos[1][0]:X} {pos[1][1]}（宽度 {ctx['widths'].get(pos[0])}）" if pos else "正例",
+           dis(pos[0], [pos[1][0]]) if pos else "关联函数里没找到合格的指令", None)
+    if pos:
+        expect("同一条指令的下一个字节（指令中间）", dis(pos[0], [pos[1][0] + 1], f"{pos[1][0] + 1:X}  指令中间\n"), "不是一条指令的开头")
+        expect("证据文件只写了 RVA、没有指令（审核 D 的 D1-N5）", dis(pos[0], [pos[1][0]], f"{pos[1][0]:X}\n"), "同时写着")
+    # 审核 D 的 D1-S3：位置型项（InstAmount 的依据在 BuffInstanceCopy 的逐字段复制里按次序取）不认依据所在函数里的指令，包括依据
+    # 命中的那条 mov eax, dword ptr [rdx + 0x48]
+    own_funcs = sorted({f for f, _w in confirm_mod._evidence_functions(steam, manifest, report, "InstAmount")})
+    own = find_shape(steam, ctx, own_funcs, lambda ins, fr: ins.mnemonic == "mov" and any(
+        op.type == confirm_mod.X86_OP_MEM and op.mem.disp == 0x48 and op.mem.index == 0 and op.size == 4 for op in ins.operands))
+    if own:
+        expect(f"位置型的 InstAmount 引用依据所在函数 {own_funcs[0]:X} 里的 {own[0]:X} {own[1].mnemonic} {own[1].op_str}（审核 D 的 D1-S3）",
+               dis("InstAmount", [own[0]], kinds=("group",)), "依据所在")
+    other = find_insn(steam, manifest, report, "InstAmount", ctx=ctx, kinds=("group",))
+    step.log(f"同组升级的 InstAmount 在依据所在函数以外的关联函数里能用的指令：{(f'{other[0]:X} {other[1]}（函数 {other[2]:X}）') if other else '没有'}")
+    if other:
+        expect("同组升级的 InstAmount 引用别的关联函数里的指令", dis("InstAmount", [other[0]], kinds=("group",)), None)
+    # 原来的自测正例（审核 D 的 D1-S2：479CD0 里和 'corpse' 比字符串的循环，movzx ecx, byte ptr [rax + rdx + 0x48]）现在不通过
+    old_pos = find_shape(steam, ctx, ctx["funcs"]("InstAmount"), lambda ins, fr: any(
+        op.type == confirm_mod.X86_OP_MEM and op.mem.disp == 0x48 and op.mem.index != 0 for op in ins.operands))
+    if old_pos:
+        expect(f"带索引的操作数 {old_pos[0]:X} {old_pos[1].mnemonic} {old_pos[1].op_str}（原来的自测正例，审核 D 的 D1-S2）",
+               dis("InstAmount", [old_pos[0]]), "索引")
     far = _unrelated_insn(steam, manifest, report, "InstAmount")
     expect("无关函数里位移相同的指令（审核 C 阻断 1）", dis("InstAmount", [far[0]]) if far else "没找到无关的指令：不在清单把", "不在清单把")
     for rva in (0x1000, 0x1001, 0x1002):
-        expect(f"{rva:X}（审核 C：没有表项的地方原来恒为指令开头）", dis("InstAmount", [rva]), "不在清单把")
-    expect("原型项 ProtoListenerAdd 用反汇编复核", dis("ProtoListenerAdd", [0x1000]), "原型项不能用反汇编复核")
-    expect("没有关联函数的 EvHeroDeath_hero_id", dis("EvHeroDeath_hero_id", [0x1000]), "没有把这一项关联到任何函数")
-    mem = find_insn(steam, manifest, report, "GameTextCap", want_ok=False, ctx=ctx)
+        expect(f"{rva:X}（审核 C：没有表项的地方原来恒为指令开头）", dis("InstAmount", [rva], f"{rva:X}\n"), "不在清单把")
+    expect("原型项 ProtoListenerAdd 用反汇编复核", dis("ProtoListenerAdd", [0x1000], "1000\n"), "原型项不能用反汇编复核")
+    expect("没有关联函数的 EvHeroDeath_hero_id", dis("EvHeroDeath_hero_id", [0x1000], "1000\n"), "没有把这一项关联到任何函数")
+    # U1 第四轮修复续 FJ（审核 D 的 D1-S2 留下的余量）：按立即数核对的项，把值换成近邻错值时也找得到合格指令的，区分不出，不算确认。
+    # EffectNameCap 的 0x40 有合格的指令，但 0x38、0x44、0x48 也有；审核 D 的 ClassIdCap 换成 0x48（正确的 0x40 没有指令）时 0x50 也有
+    amb_insn = find_insn(steam, manifest, report, "EffectNameCap", ctx=ctx)
+    if amb_insn:
+        expect(f"EffectNameCap 引用 {amb_insn[0]:X} {amb_insn[1]}（近邻错值也有合格指令）", dis("EffectNameCap", [amb_insn[0]]), "区分不出错值")
+    cic = types.SimpleNamespace(**{**manifest.items["ClassIdCap"].__dict__, "value": 0x48})
+    amb48 = ctx["ambiguity"](cic)
+    expect(f"审核 D 的 ClassIdCap 换成 0x48：近邻 {', '.join(f'{n:#x}' for n in sorted(amb48))} 也有合格指令", "区分不出" if amb48 else None, "区分不出")
+    step.data["ambiguity"] = {"EffectNameCap": {f"{n:#x}": f"{a:X}" for n, a in ctx["ambiguity"](manifest.items["EffectNameCap"]).items()},
+                              "ClassIdCap=0x48": {f"{n:#x}": f"{a:X}" for n, a in amb48.items()},
+                              "EffectReadSize": {f"{n:#x}": f"{a:X}" for n, a in ctx["ambiguity"](manifest.items["EffectReadSize"]).items()}}
+    # U1 第四轮修复续 FJ：GameTextCap 改成了 RUNTIME（FI），SIZE 项 [基址+大小] 的反例换成同值的 EffectNameCap
+    mem = find_insn(steam, manifest, report, "EffectNameCap", want_ok=False, ctx=ctx)
     if mem:
-        expect(f"SIZE 项 GameTextCap 引用 [基址+0x40] 的内存访问（{mem[1]}）", dis("GameTextCap", [mem[0]]), "没有 GameTextCap 的值")
-    rva_ok = find_insn(steam, manifest, report, "EffectListBuffIds", ctx=ctx)
-    expect("DD_FUNC 关联的 ParseEffectFile 里带着 EffectListBuffIds 的立即数", dis("EffectListBuffIds", [rva_ok[0]]) if rva_ok else "没找到", None)
+        expect(f"SIZE 项 EffectNameCap 引用 [基址+0x40] 的内存访问（{mem[1]}）", dis("EffectNameCap", [mem[0]]), "[基址+大小]")
+    else:
+        step.log("SIZE 项 EffectNameCap 的关联函数里没有 [基址+0x40] 的内存访问，[基址+大小] 的反例没测")
+    small = [i for i, it in sorted(manifest.items.items()) if it.check == "NONE" and isinstance(it.value, int) and it.value in (4, 8)
+             and it.type in ("SIZE", "COUNT", "CONST", "OFFSET") and not confirm_mod.is_width_item(manifest, it) and ctx["funcs"](i)
+             and not i.startswith("Proto")][:1]
+    for iid in tuple(small) + ("StdVectorFirst", "BattleStateNone", "ForgedListenerVtableSlots"):
+        expect(f"值是 {manifest.items[iid].value} 的 {iid} 用反汇编复核（审核 D 的 D1-S2）", dis(iid, [0x1000], "1000\n"), "不能用反汇编复核")
+    # U1 第四轮修复续 FJ（主线的决定）：EffectReadSize 去掉了人工声明，改用反汇编复核（Effect 组，ParseEffectFile 里 lea rcx,[rsi+438h]）
+    got = find_insn(steam, manifest, report, "EffectReadSize", ctx=ctx)
+    expect(f"EffectReadSize 的反汇编复核：{(f'{got[0]:X} {got[1]}（函数 {got[2]:X}）') if got else '关联函数里没有合格的指令'}",
+           dis("EffectReadSize", [got[0]]) if got else "没有合格的指令", None)
+    near = {}
+    for v in (0x430, 0x434, 0x43C, 0x440, 0x448):
+        probe = types.SimpleNamespace(**{**manifest.items["EffectReadSize"].__dict__, "value": v})
+        near[v] = sum(1 for f in ctx["funcs"]("EffectReadSize") for _a, ins in ctx["dis"].function(f)[1].items()
+                      if confirm_mod.check_insn(probe, ins, ctx["dis"].function(f)[2]) is None)
+    step.log("EffectReadSize 换成近邻的错值时关联函数里合格的指令条数（SIZE 立即数的余量，ADR 0035「局限」）："
+             + "、".join(f"{v:#x} {n} 条" for v, n in near.items()))
+    step.data["effect_read_size_near"] = {f"{v:#x}": n for v, n in near.items()}
+    # 宽度核对（U1 第四轮修复续 FJ，主线在 fix-brief-5.md 的决定）：FI 复核出会影响写的四个宽度项。只认用这个宽度登记的字段自己的
+    # 运行时依据那条指令，访问宽度要等于值；值换成 2、4、8 里别的宽度时同一条指令不通过，别处同一个位移的访问（别的对象）不认
+    width_log = {}
+    for iid in ("ActorFloatSize", "ActorIdSize", "BattleIntSize", "BuffGuidSize"):
+        cands = ctx["width"](iid)
+        fit = sorted(a for a, c in (cands or {}).items() if c["size"] == manifest.items[iid].value)
+        width_log[iid] = {f"{a:X}": f"{c['insn']}（{c['field']}，{c['size']} 字节）" for a, c in sorted((cands or {}).items())}
+        shown = "；".join(f"{a:X} {c['insn']}" for a, c in sorted((cands or {}).items())[:3])
+        expect(f"宽度核对 {iid}：{len(cands or {})} 条依据指令（{shown}）", dis(iid, fit[:1]) if fit else "没有访问宽度等于值的依据指令", None)
+        if not fit:
+            continue
+        for wrong in (2, 4, 8):
+            if wrong == manifest.items[iid].value:
+                continue
+            probe = types.SimpleNamespace(**{**manifest.items[iid].__dict__, "value": wrong})
+            lines_ = (work / f"disasm_{iid}.txt").read_text(encoding="utf-8")
+            (work / f"disasm_{iid}_{wrong}.txt").write_text(lines_, encoding="utf-8")
+            why, _r = confirm_mod.check_width(work / f"disasm_{iid}_{wrong}.txt", probe, [f"{fit[0]:X}"], cands)
+            expect(f"宽度核对 {iid} 的值换成 {wrong}（同一条指令）", why, "访问宽度")
+            others = [a for a, c in cands.items() if c["size"] == wrong]
+            expect(f"宽度核对 {iid} 的值换成 {wrong}：依据指令里有没有访问 {wrong} 字节的", "有" if others else "没有：不通过", "不通过")
+    step.data["width"] = width_log
+    # 同一个位移上别的对象的访问（Hero 自己 +0x1320 的 8 字节字段，mov rax,qword ptr [rcx+0x1320]）、依据之外的同宽度访问都不认
+    for iid, disp in (("ActorIdSize", manifest.items["MonsterGuid"].value), ("ActorFloatSize", manifest.items["ActorHp"].value)):
+        cands = ctx["width"](iid) or {}
+        other = find_shape(steam, ctx, ctx["funcs"](iid), lambda ins, fr, disp=disp, cands=cands: ins.address not in cands and ins.mnemonic != "lea"
+                           and any(op.type == confirm_mod.X86_OP_MEM and op.mem.disp == disp and op.mem.index == 0 for op in ins.operands))
+        if other:
+            expect(f"宽度核对 {iid} 引用依据以外的 {other[0]:X} {other[1].mnemonic} {other[1].op_str}", dis(iid, [other[0]]), "依据读偏移的那条指令")
+    expect("宽度核对：不是宽度项的 EffectNameCap 照旧按立即数", "不是" if ctx["width"]("EffectNameCap") is None else "是宽度项", "不是")
+    # check_insn 的形状（审核 D 的 D1-S2、D1-N4）：在 Steam 版里找真实的指令，按它的位移、立即数造一个项，只看 check_insn
+    all_funcs = sorted({f for i in ("TargetHit", "InstAmount", "UgcPath", "ClassIdCap") for f in ctx["funcs"](i)})
+    shapes = [
+        ("call [reg+X]", lambda ins, fr: ins.mnemonic == "call" and any(op.type == confirm_mod.X86_OP_MEM and op.mem.base not in (0, confirm_mod.X86_REG_RSP, confirm_mod.X86_REG_RIP) and op.mem.disp > 8 for op in ins.operands), "OFFSET", "call"),
+        ("nop [reg+X]", lambda ins, fr: ins.mnemonic.startswith("nop") and any(op.type == confirm_mod.X86_OP_MEM for op in ins.operands), "OFFSET", "nop"),
+        ("[rsp+X] 的读", lambda ins, fr: ins.mnemonic == "mov" and len(ins.operands) == 2 and ins.operands[1].type == confirm_mod.X86_OP_MEM and ins.operands[1].mem.base == confirm_mod.X86_REG_RSP and ins.operands[1].mem.disp > 8, "OFFSET", "rsp"),
+        ("帧指针 [rbp+X] 的读", lambda ins, fr: fr and ins.mnemonic == "mov" and len(ins.operands) == 2 and ins.operands[1].type == confirm_mod.X86_OP_MEM and ins.operands[1].mem.base == confirm_mod.X86_REG_RBP and ins.operands[1].mem.disp > 8, "OFFSET", "rsp"),
+        ("目的在栈上的立即数写入", lambda ins, fr: ins.mnemonic == "mov" and len(ins.operands) == 2 and ins.operands[0].type == confirm_mod.X86_OP_MEM and ins.operands[0].mem.base == confirm_mod.X86_REG_RSP and ins.operands[1].type == confirm_mod.X86_OP_IMM and ins.operands[1].imm > 8, "SIZE", "栈上"),
+    ]
+    for what, pred, kind, want in shapes:
+        got = find_shape(steam, ctx, all_funcs, pred)
+        if not got:
+            step.log(f"check_insn 的形状「{what}」：关联函数里没找到这种指令，没测")
+            continue
+        rva, ins, frame = got
+        if kind == "OFFSET":
+            mem_op = next(op for op in ins.operands if op.type == confirm_mod.X86_OP_MEM)
+            item = fake("OFFSET", mem_op.mem.disp)
+        else:
+            item = fake("SIZE", next(op.imm for op in ins.operands if op.type == confirm_mod.X86_OP_IMM))
+        expect(f"check_insn：{what} {rva:X} {ins.mnemonic} {ins.op_str}（审核 D 的 D1-S2、D1-N4）", confirm_mod.check_insn(item, ins, frame), want)
+    width_case = find_shape(steam, ctx, all_funcs, lambda ins, fr: ins.mnemonic in ("movzx", "cmp", "mov") and any(
+        op.type == confirm_mod.X86_OP_MEM and op.size == 1 and op.mem.index == 0 and op.mem.disp > 8
+        and op.mem.base not in (0, confirm_mod.X86_REG_RSP, confirm_mod.X86_REG_RIP, confirm_mod.X86_REG_RBP) for op in ins.operands))
+    if width_case:
+        rva, ins, frame = width_case
+        disp = next(op.mem.disp for op in ins.operands if op.type == confirm_mod.X86_OP_MEM)
+        expect(f"check_insn：按 1 字节访问的 {rva:X} {ins.mnemonic} {ins.op_str} 当宽度 4 的字段（审核 D 的 D1-S2）",
+               confirm_mod.check_insn(fake("OFFSET", disp), ins, frame, 4), "访问宽度")
+        expect(f"check_insn：同一条指令当宽度 1 的字段", confirm_mod.check_insn(fake("OFFSET", disp), ins, frame, 1), None)
     # 2. result_tail_flag
     tail = mutants_mod.OUT_DIR / "result_tail_flag.exe"
     if not tail.is_file():
@@ -789,16 +1147,34 @@ def step_confirm(step, out_dir, args):
     if not ok_tail:
         step.fail("result_tail_flag：EffectApplyResultSize 要在确认清单里，关联函数里的指令不能给出 0x20")
     # 3. 运行记录
+    from . import records as records_mod  # noqa: PLC0415
+    cc = _candidate_check()
     runs = confirm_mod.RunEvidence(manifest, steam, digest)
     good_dir = write_candidate_run(work / "run_good", manifest, digest, steam.sha1, "steam")
 
-    def run(iid, folder):
-        why, _rec = confirm_mod.check_run([str(folder)], manifest.items[iid], runs)
+    def run(iid, folder, runs_=None):
+        why, _rec = confirm_mod.check_run([str(folder)], manifest.items[iid], runs_ or runs)
         return why
     expect("夹具的候选运行：UgcPath", run("UgcPath", good_dir), None)
     expect("夹具的候选运行：推出的 NativePayloadFields", run("NativePayloadFields", good_dir), None)
+    expect("夹具的候选运行：InstStat（带 also，6 张 sub_type 表都通过）", run("InstStat", good_dir), None)
+    expect("夹具的候选运行：写回的 QyCampingPointBuff_points（game_listener_writes）", run("QyCampingPointBuff_points", good_dir), None)
     expect("夹具的候选运行：只有弱检查的 ProtoCreateAppSystems", run("ProtoCreateAppSystems", good_dir), "弱检查")
+    expect("夹具的候选运行：原型项 ProtoListenerAdd 的前缀检查（审核 D 的 D2-B2，降为弱）", run("ProtoListenerAdd", good_dir), "弱检查")
+    expect("夹具的候选运行：容量项 ClassIdCap（审核 D 的 D2-N1，降为弱）", run("ClassIdCap", good_dir), "弱检查")
     expect("夹具的候选运行：不能用运行记录确认的 BuiltinStatus", run("BuiltinStatus", good_dir), "不能用运行记录确认")
+    only_range = write_candidate_run(work / "run_range_only", manifest, digest, steam.sha1, "steam",
+                                     mutate=lambda d: None if d["check"] == "game_listener_writes" else d)
+    expect("只有 float_range 的 QyCurioInteractionBuff_stress（审核 D 的 D1-S5、D2-B2，范围检查是弱的）",
+           run("QyCurioInteractionBuff_stress", only_range), "弱检查")
+    no_sub = write_candidate_run(work / "run_no_substat", manifest, digest, steam.sha1, "steam",
+                                 mutate=lambda d: None if d["item"].startswith("SubStat") else d)
+    expect("InstStat 只有自己的范围检查、同一次运行里没有 sub_type 表的记录（also）", run("InstStat", no_sub), "也通过才算")
+    no_plugin_hash = write_candidate_run(work / "run_plugin_hash", manifest, digest, steam.sha1, "steam",
+                                         mutate=lambda d: {k: v for k, v in d.items() if k != "plugin_manifest_sha256"})
+    expect("插件记录没有自己编进去的清单哈希（审核 D 的 D2-N2）", run("UgcPath", no_plugin_hash), "插件编进去的清单哈希")
+    guid = write_candidate_run(work / "run_guid", manifest, digest, steam.sha1, "steam", items={"UgcPath", "BuffGuidSize", "ProtoAddBuff"})
+    expect("目录里有 combat.cpp 写的 BuffGuidSize/guid_counter_u32（审核 D 的 D2-B1），UgcPath 照样确认", run("UgcPath", guid), None)
     only = write_candidate_run(work / "run_only_ugc", manifest, digest, steam.sha1, "steam", items={"UgcPath"})
     expect("只有 UgcPath 记录的目录确认 UgcObjectId（batch 夹带）", run("UgcObjectId", only), "自己的记录")
     hollow = work / "run_hollow"
@@ -820,61 +1196,182 @@ def step_confirm(step, out_dir, args):
         results.append(("u1fd-unknown-noshield", not nonone))
         if nonone:
             step.fail("未知版本自检的真实日志不能确认任何一项")
-    fe_logs = PROJECT / "build" / "rig_logs" / "u1fe-candidate"
+    # FI 的游戏内候选运行（HEAD 加第四轮修复和续篇 FI 的构建，清单哈希 9db9f39c…；U1 第四轮修复续 FJ 从 FG 的 u1fg-candidate 换过来，
+    # 那份的清单哈希 93bd920a… 和现在的不同，一项也不确认）：按现在的清单正向确认菜单层面的项
+    fg_logs = PROJECT / "build" / "rig_logs" / "u1fi-candidate"
     fe_manifest = PROJECT / "build" / "u1ff" / "fe_manifest"
+    if (fg_logs / "DDCore.log").is_file():
+        menu = set(i for i in cc.expected_items("menu", False) if manifest.items.get(i) and manifest.items[i].check == "NONE")
+        okfg = sorted(iid for iid, it in manifest.items.items() if it.check == "NONE" and run(iid, fg_logs) is None)
+        step.log(f"FI 的候选运行 {fg_logs.name}：按现在的清单（{digest[:12]}…）正向确认 {len(okfg)} 项"
+                 f"{'，正是 candidate_check 菜单范围的 ' + str(len(menu)) + ' 项' if set(okfg) == menu else '：' + str(okfg) + '，菜单范围 ' + str(sorted(menu))}")
+        good_fg = set(okfg) == menu and bool(menu)
+        if (fe_manifest / "layout.inc").is_file():
+            fm = manifest_mod.load(str(fe_manifest / "signatures.inc"), str(fe_manifest / "layout.inc"))
+            fdigest = confirm_mod.manifest_sha256(fe_manifest / "signatures.inc", fe_manifest / "layout.inc")
+            fruns = confirm_mod.RunEvidence(fm, steam, fdigest)
+            other = [iid for iid, it in fm.items.items() if it.check == "NONE" and confirm_mod.check_run([str(fg_logs)], it, fruns)[0] is None]
+            step.log(f"同一份日志按 FE 的清单副本（{fdigest[:12]}…）确认 {len(other)} 项（哈希不同，应为 0）")
+            good_fg = good_fg and not other
+        old_fg = PROJECT / "build" / "rig_logs" / "u1fg-candidate"
+        if (old_fg / "DDCore.log").is_file():
+            stale = [iid for iid, it in manifest.items.items() if it.check == "NONE" and run(iid, old_fg) is None]
+            step.log(f"FG 的候选运行 {old_fg.name}（清单哈希 93bd920a…）按现在的清单确认 {len(stale)} 项（应为 0）")
+            good_fg = good_fg and not stale
+        results.append(("u1fi-candidate", good_fg))
+        if not good_fg:
+            step.fail("FI 的候选运行应当按现在的清单确认菜单范围的项，按别的清单一项也不确认")
+    else:
+        step.log(f"没有 {fg_logs}（FI 的游戏内候选运行），跳过正向确认")
+    fe_logs = PROJECT / "build" / "rig_logs" / "u1fe-candidate"
     if (fe_logs / "DDCore.log").is_file() and (fe_manifest / "layout.inc").is_file():
         fm = manifest_mod.load(str(fe_manifest / "signatures.inc"), str(fe_manifest / "layout.inc"))
         fdigest = confirm_mod.manifest_sha256(fe_manifest / "signatures.inc", fe_manifest / "layout.inc")
         fruns = confirm_mod.RunEvidence(fm, steam, fdigest)
-        okfe = sorted(iid for iid, it in fm.items.items() if it.check == "NONE"
-                      and confirm_mod.check_run([str(fe_logs)], it, fruns)[0] is None)
-        menu = {"ProtoListenerAdd", "ProtoQueryListenerAdd", "ProtoStdFuncDoCall", "ProtoStorageReadFile", "ProtoUpdateStateInternal",
-                "RttiTypeDescriptorName", "RttiObjectLocatorSize", "RttiClassHierarchySize", "RttiBaseClassDescriptorSize",
-                "StdVectorFirst", "StdVectorLast", "UgcIdNameCap", "UgcIdSource", "UgcIdSourceCap", "UgcObjectId", "UgcPath",
-                "UgcPathCap", "UserServicesInstalled"}
-        now = sorted(iid for iid, it in manifest.items.items() if it.check == "NONE" and run(iid, fe_logs) is None)
-        step.log(f"FE 的候选运行 {fe_logs.name}：按 FE 的清单（{fdigest[:12]}…）正向确认 {len(okfe)} 项"
-                 f"{'，正是菜单层面的 18 项' if set(okfe) == menu else '：' + str(okfe)}；按现在的清单（哈希不同）确认 {len(now)} 项")
-        results.append(("u1fe-candidate", set(okfe) == menu and not now))
-        if set(okfe) != menu or now:
-            step.fail("FE 的候选运行应当按 FE 的清单确认菜单层面的 18 项，按别的清单一项也不确认")
+        okfe = [iid for iid, it in fm.items.items() if it.check == "NONE" and confirm_mod.check_run([str(fe_logs)], it, fruns)[0] is None]
+        step.log(f"FE 的候选运行 {fe_logs.name} 按 FE 的清单确认 {len(okfe)} 项（FE 的插件记录没有 plugin_manifest_sha256，整个目录不算，应为 0）")
+        results.append(("u1fe-candidate", not okfe))
+        if okfe:
+            step.fail("FE 的插件记录没有自己的清单哈希，目录不能用来确认（审核 D 的 D2-N2）")
     # 4. 人工声明
-    item = manifest.items["ProtoCreateAppSystems"]
-    expect("人工声明 ProtoCreateAppSystems（DD_ATTEST）", confirm_mod.check_source(
-        {"method": "attest", "reason": "selftest：看过加载器 detour 只转发 rcx"}, item, ctx)[0], None)
+    item = manifest.items["EvHeroDeath_hero_id"]
+    expect("人工声明 EvHeroDeath_hero_id（DD_ATTEST，只读的负载字段）", confirm_mod.check_source(
+        {"method": "attest", "reason": "selftest：看过 HeroDeathEvent 的构造，hero_id 在 +0x10"}, item, ctx)[0], None)
+    expect("人工声明 EffectReadSize（U1 第四轮修复续 FI 去掉了 DD_ATTEST，改用反汇编复核）", confirm_mod.check_source(
+        {"method": "attest", "reason": "selftest：看过 Effect 的构造和复制的大小"}, manifest.items["EffectReadSize"], ctx)[0], "不能人工声明")
+    for iid in ("ActorFloatSize", "ActorIdSize", "BattleIntSize", "BuffGuidSize"):
+        expect(f"人工声明会影响写的 {iid}（FI 复核后没加 DD_ATTEST）", confirm_mod.check_source(
+            {"method": "attest", "reason": "selftest：看过宽度"}, manifest.items[iid], ctx)[0], "不能人工声明")
+    # 成批的人工声明（U1 第四轮修复续 FJ）：同一个结构或组、逐项写名字、理由不照抄
+    md = [i for i in sorted(manifest.items) if i.startswith("EvMonsterDeath_") and manifest.items[i].attest]
+    batch_cases = [
+        ("成批声明 EvMonsterDeath 负载的 {n} 项".format(n=len(md)), {"method": "attest", "items": md, "reason": "selftest：看过 MonsterDeathEvent 的构造"}, None),
+        ("成批声明 Ugc 组的项", {"method": "attest", "items": ["UgcIdNameCap", "UgcListKeyCap", "UgcPathCap"], "reason": "selftest：看过 UGC 的读法"}, None),
+        ("成批声明跨两个结构", {"method": "attest", "items": md[:1] + ["EvHeroDeath_hero_id"], "reason": "selftest：看过两个事件"}, "不在同一个结构或组里"),
+        ("成批声明用通配", {"method": "attest", "items": ["EvMonsterDeath_*"], "reason": "selftest：看过 MonsterDeathEvent"}, "不认通配"),
+        ("成批声明夹带没有 DD_ATTEST 的项", {"method": "attest", "items": md[:1] + ["EvMonsterDeath_hero"] if "EvMonsterDeath_hero" in manifest.items
+                                          else ["UgcPathCap", "UgcPath"], "reason": "selftest：看过"}, "不能成批声明"),
+        ("成批声明理由照抄", {"method": "attest", "items": md, "reason": manifest.items[md[0]].attest}, "照抄"),
+        ("成批声明没写理由", {"method": "attest", "items": md, "reason": ""}, "写明核实了什么"),
+    ]
+    for what, b, want in batch_cases:
+        expect(what, confirm_mod.check_attest_batch(b, manifest)[0], want)
+    decl = confirm_mod.attest_declarations({"A": {"method": "attest", "via": "batches[1]"}, "B": {"method": "attest", "via": "batches[1]"},
+                                            "C": {"method": "attest", "via": "item"}, "D": {"method": "run", "via": "batches[0]"}})
+    expect(f"声明条数：一份 batch 两项加一项逐项写 = {decl}", None if decl == 2 else f"算出 {decl}", None)
+    groups = confirm_mod.attest_suggestions(manifest, [i for i, it in manifest.items.items() if it.attest])
+    step.log(f"人工声明的项 {sum(1 for it in manifest.items.values() if it.attest)} 个，按结构、组成批后 {len(groups)} 条声明")
+    step.data["attest_groups"] = groups
     expect("人工声明照抄清单的理由", confirm_mod.check_source({"method": "attest", "reason": item.attest}, item, ctx)[0], "照抄")
     expect("人工声明没有 DD_ATTEST 的 UgcPath", confirm_mod.check_source(
         {"method": "attest", "reason": "selftest：没有标的项"}, manifest.items["UgcPath"], ctx)[0], "不能人工声明")
-    # 5. 主清单不能 --yes
+    expect("人工声明 FG 去掉了 DD_ATTEST 的 ProtoCreateAppSystems（审核 D 的 D1-S4）", confirm_mod.check_source(
+        {"method": "attest", "reason": "selftest：看过加载器 detour 只转发 rcx"}, manifest.items["ProtoCreateAppSystems"], ctx)[0], "不能人工声明")
+    # 5. 原型检查
+    for iid in ("ProtoSaveSlotBackup", "ProtoStorageQueueWrite", "ProtoActorDamage", "ProtoBuffRuleActive", "ProtoCreateAppSystems"):
+        expect(f"原型检查 {iid}（DD_PROTO {' '.join(manifest.items[iid].proto) or '空'}）",
+               confirm_mod.check_source({"method": "proto"}, manifest.items[iid], ctx)[0], None)
+    for iid in ("ProtoStorageReadFile", "ProtoActorDamage", "ProtoBuffRuleActive", "ProtoApplyHit"):
+        it = manifest.items[iid]
+        short = types.SimpleNamespace(**{**it.__dict__, "proto": it.proto[:-1]})
+        expect(f"原型检查 {iid} 少了最后一个参数（游戏在末尾加了参数时就是这样，审核 D 的 D2-B2）",
+               confirm_mod.check_source({"method": "proto"}, short, ctx)[0], "用到了原型")
+    xmm = manifest.items["ProtoActorDamage"]
+    swapped = types.SimpleNamespace(**{**xmm.__dict__, "proto": [k if n != 2 else "i" for n, k in enumerate(xmm.proto)]})
+    expect("原型检查 ProtoActorDamage 第 3 个参数（xmm2 的伤害）写成整数", confirm_mod.check_source({"method": "proto"}, swapped, ctx)[0], "用到了原型")
+    expect("原型检查不适用的 ProtoStdFuncDoCall", confirm_mod.check_source({"method": "proto"}, manifest.items["ProtoStdFuncDoCall"], ctx)[0], "不适用")
+    expect("不是原型项的 UgcPath 写 proto", confirm_mod.check_source({"method": "proto"}, manifest.items["UgcPath"], ctx)[0], "只给原型项")
+    # 6. 主清单不能 --yes（审核 D 的 D1-S6：按解析后的路径判断）；插件要 --out（D1-S7）
     before = _hash_files(_repo_files())
-    ns = argparse.Namespace(exe=mutants_mod.STEAM, label=None, replace=False, allow_optional=False, tree=None, baseline=None, out=None,
-                            sigs=None, layout=None, confirm=None, confirm_template=None, yes=True)
-    buf = io.StringIO()
-    code = repair_mod.cmd_accept(ns, buf)
+
+    def try_accept(**kw):
+        ns = argparse.Namespace(exe=mutants_mod.STEAM, label=None, replace=False, allow_optional=False, tree=None, baseline=None, out=None,
+                                sigs=None, layout=None, confirm=None, confirm_template=None, yes=True)
+        for k, v in kw.items():
+            setattr(ns, k, v)
+        buf = io.StringIO()
+        return repair_mod.cmd_accept(ns, buf), buf.getvalue()
+    plugin_sigs = PROJECT / "templates" / "native" / "sigs.example.inc"
+    cases = [("不带 --tree", {}, "不能用 --yes"),
+             ("--tree 指向仓库本身", {"tree": str(PROJECT)}, "不能用 --yes"),
+             ("--sigs/--layout 指向主清单", {"sigs": str(manifest_mod.SIGS_FILE), "layout": str(manifest_mod.LAYOUT_FILE),
+                                           "out": str(work / "plugin_out")}, "不能用 --yes"),
+             ("插件的 --sigs 不带 --out", {"sigs": str(plugin_sigs)}, "--out")]
+    ok6 = True
+    for what, kw, want in cases:
+        code, text = try_accept(**kw)
+        good = code != 0 and want in text
+        ok6 = ok6 and good
+        step.log(f"accept --yes（{what}）：退出码 {code}，{'拒绝' if good else '没有按预期拒绝：' + text[-200:]}")
     after = _hash_files(_repo_files())
-    ok5 = code != 0 and "不能用 --yes" in buf.getvalue() and before == after
-    step.log(f"主清单 accept --yes：退出码 {code}，{'拒绝、仓库没变' if ok5 else '不符合预期'}")
-    results.append(("main --yes", ok5))
-    if not ok5:
-        step.fail("仓库的主清单 accept 不能 --yes")
-    # 6. accept 的逐行改动
+    ok6 = ok6 and before == after
+    step.log("仓库里的清单和基线" + ("没有变化" if before == after else "变了"))
+    results.append(("main --yes", ok6))
+    if not ok6:
+        step.fail("仓库的主清单 accept 不能 --yes（按解析后的路径判断），插件的 accept 要 --out")
+    # 7. accept 的逐行改动
     from . import patch as patch_mod  # noqa: PLC0415
     text = manifest_mod.SIGS_FILE.read_text(encoding="utf-8")
-    fake = "a" * 40
-    cand = patch_mod.set_candidate_build(text, fake, "selftest")
-    known, converted = patch_mod.convert_candidate_build(cand, fake, "selftest")
+    fakesha = "a" * 40
+    cand = patch_mod.set_candidate_build(text, fakesha, "selftest")
+    known, converted = patch_mod.convert_candidate_build(cand, fakesha, "selftest")
     edits = patch_mod.line_edits(cand, known)
     layout_text = manifest_mod.LAYOUT_FILE.read_text(encoding="utf-8")
     h_cand = confirm_mod.manifest_sha256_text(cand, layout_text)
     h_known = confirm_mod.manifest_sha256_text(known, layout_text)
     back = confirm_mod.manifest_sha256_text(patch_mod.undo_edits(known, edits), layout_text)
-    ok6 = converted and h_cand != h_known and back == h_cand and len(edits) == 1 and edits[0]["before"] == [f'DD_CANDIDATE_BUILD("{fake}", "selftest")']
+    ok7 = converted and h_cand != h_known and back == h_cand and len(edits) == 1 and edits[0]["before"] == [f'DD_CANDIDATE_BUILD("{fakesha}", "selftest")']
     step.log(f"accept 的逐行改动：候选记录换成 DD_KNOWN_BUILD {len(edits)} 处，清单哈希 {h_cand[:12]}… → {h_known[:12]}…，"
              f"还原后 {'等于' if back == h_cand else '不等于'}确认时的")
-    results.append(("undo_edits", ok6))
-    if not ok6:
+    results.append(("undo_edits", ok7))
+    if not ok7:
         step.fail("accept 的逐行改动应当能还原确认时的清单")
-    step.data = {"results": results}
+    # 8. 覆盖表和源码的双向核对（审核 D 的 D2-B1）
+    now = cc.source_consistency()
+    saved = records_mod.COVERAGE
+    try:
+        records_mod.COVERAGE = tuple(c for c in saved if c.check != "guid_counter_u32")
+        no_guid = cc.source_consistency()
+        records_mod.COVERAGE = tuple(saved) + (records_mod.Check("UgcPath", "probe_layout", "selftest_nobody_writes", "menu", "strong", "selftest"),)
+        extra = cc.source_consistency()
+    finally:
+        records_mod.COVERAGE = saved
+    ok8 = not now and any("guid_counter_u32" in p for p in no_guid) and any("selftest_nobody_writes" in p and "没有源码写它" in p for p in extra)
+    step.log(f"覆盖表和源码的双向核对：现在 {len(now)} 个问题{(' ' + str(now[:3])) if now else ''}；去掉 guid_counter_u32 时"
+             f"{'报出' if any('guid_counter_u32' in p for p in no_guid) else '没报出'}；加一条没人写的检查时"
+             f"{'报出' if any('selftest_nobody_writes' in p for p in extra) else '没报出'}")
+    results.append(("coverage consistency", ok8))
+    if not ok8:
+        step.fail("覆盖表和源码的双向核对不对（审核 D 的 D2-B1）")
+    # 9. BuildNumberCall 的位置核对（U1 第四轮修复续 FJ，主线的决定）：FH 放行的「起点是特征码解析到的数据」收窄成只读数据节、而且是
+    # 特征码自己的同一性依据。起点在 .text 里但不在任何函数里、在可写的数据节里、是清单项的依据、要读值时，仍然是无法确认
+    import dataclasses  # noqa: PLC0415
+    from . import evidence as evidence_mod  # noqa: PLC0415
+    from . import position as position_mod  # noqa: PLC0415
+    bev = next(e for e in manifest.evidence if e.item == "BuildNumberCall" and e.sig == "BuildNumberCall")
+    sig_results = sigs_mod.resolve_all(steam, manifest, manifest.known_builds.get(steam.sha1), foreign)
+    hit = evidence_mod.evaluate(steam, manifest, sig_results, bev).hit
+    pc = position_mod.PositionCheck(steam, {"evidence": [{"item": bev.item, "index": bev.index, "status": "ok", "function": None}], "sigs": {}}, None)
+    gap = next((r for r in range(steam.text_start + 0x1000, steam.text_start + 0x200000) if steam.enclosing_function(r) is None), None)
+    data_rva = next((a for n, (a, _e) in steam.sections.items() if steam.section_flags.get(n, 0) & 0x80000000 and not steam.section_flags[n] & 0x20000000), None)
+    pos_cases = [(f"真实的 BuildNumberCall（{hit:X}，{steam.section_of(hit)}）", bev, hit, position_mod.AGREE),
+                 (f"起点在 .text 里但不在任何函数里（{gap:X}）" if gap else "起点在 .text 的空隙里（没找到）", bev, gap, position_mod.UNKNOWN),
+                 (f"起点在可写的数据节里（{data_rva:X}，{steam.section_of(data_rva)}）" if data_rva else "可写数据节（没找到）", bev, data_rva, position_mod.UNKNOWN),
+                 ("清单项的依据（BuildNumberBufferSize 换上同样的起点）", dataclasses.replace(bev, item="BuildNumberBufferSize"), hit, position_mod.UNKNOWN),
+                 ("要读值的依据（read U32）", dataclasses.replace(bev, read="U32"), hit, position_mod.UNKNOWN)]
+    ok9 = True
+    for what, ev_, at, want in pos_cases:
+        got = pc.entry_position(manifest, sig_results, ev_, at)[0] if at is not None else None
+        good = got == want
+        ok9 = ok9 and good
+        step.log(f"BuildNumberCall 的位置核对（{what}）：{got}，预期 {want}{'' if good else '  ← 不符合预期'}")
+    pos_real = next((r for r in report.get("positions", {}).values() if r.get("item") == "BuildNumberCall"), None) if isinstance(report.get("positions"), dict) else None
+    if pos_real is not None:
+        step.log(f"Steam 版 verify 里 BuildNumberCall[0] 的位置核对：{pos_real.get('status')}（{pos_real.get('detail')}）")
+    results.append(("buildnumber position", ok9))
+    if not ok9:
+        step.fail("BuildNumberCall 的位置核对：只有特征码自己的同一性依据、起点在只读数据节里才算对上（主线的决定）")
+    step.data = {"results": results, **{k: v for k, v in step.data.items() if k != "results"}}
 
 
 # ---- 5. 规则自检（U1 修复 FB） ----
@@ -1126,12 +1623,14 @@ def gate_fc(step, work, args, loose_manifest, loose_baselines, inst44):
             r["pattern"] = r["pattern"] + " 00"
     rep6 = verify_mod.verify_exe(mutants_mod.STEAM, manifest, [patched], verify_mod.SECTIONS, foreign)
     flagged6 = sorted(rep6.get("group_flags", {}))
-    want6 = {"InstStat", "InstScalarSize", "InstFlagSize", "GameTextCap"} | {i for i in manifest.positional if i.startswith("Inst")}
+    # U1 第四轮修复续 FJ：InstScalarSize、InstFlagSize、GameTextCap 改成了 RUNTIME（FI），不再跟着同组升级
+    want6 = {"InstStat"} | {i for i in manifest.positional if i.startswith("Inst")}
     fixes = {iid: layoutfix_mod.ItemFix(iid, it.need, it.check, it.value) for iid, it in manifest.items.items()}
     fixes["InstRuleFloat"].status = "repaired-中"
     repair_mod.group_upgrade(manifest, fixes, {})
     upgraded = sorted(i for i, f in fixes.items() if f.status == "manual")
-    ok6 = want6 <= set(flagged6) and rep6["exit_code"] == 0 and {"InstStat", "InstScalarSize", "InstSubHash"} <= set(upgraded)
+    ok6 = want6 <= set(flagged6) and rep6["exit_code"] == 0 and {"InstStat", "InstSubHash"} <= set(upgraded) \
+        and not {"InstScalarSize", "InstFlagSize", "GameTextCap"} & set(flagged6)
     step.log(f"应修 5（依据模式重新生成）：verify 同组有变化 {len(flagged6)} 项（退出码 {rep6['exit_code']}）；repair 的同组升级 "
              f"{len(upgraded)} 项（{', '.join(upgraded[:6])} …）")
     if not ok6:

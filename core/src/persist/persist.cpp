@@ -91,6 +91,10 @@ void ReadProfileDevice(void* const volatile* sm, char* out, std::size_t cap)
         return;
     }
     SafeString(reinterpret_cast<const char*>(device + kStorageDeviceName), out, (std::min)(cap, kStorageDeviceNameCap));
+    // 护栏（U1 第四轮修复续 FI）：设备名填满了容量（可能被截断：StorageDeviceNameCap 比游戏的数组小，或者名字比容量长）时按读不出
+    // 处理，persist 取不到设备名就拒绝（ValidDevice），不会让两个只差在截掉部分的 profile 共用一个目录。容量偏大时名字照样在 0 处结束，
+    // 没有影响（只读到名字的 0 为止）
+    const bool truncated = strnlen(out, (std::min)(cap, kStorageDeviceNameCap)) + 1 >= (std::min)(cap, kStorageDeviceNameCap);
     if (cand::Active() && cap >= kStorageDeviceNameCap) {
         // 候选版本的核对记录（U1 修复 FE）：设备名在 char[0x80] 里以 0 结尾、是可打印的 ASCII（StorageDeviceNameCap）
         const std::size_t length = strnlen(out, kStorageDeviceNameCap);
@@ -99,6 +103,9 @@ void ReadProfileDevice(void* const volatile* sm, char* out, std::size_t cap)
             printable = out[i] >= 0x20 && out[i] < 0x7F;
         }
         cand::Record("StorageDeviceNameCap", "device_name_terminated", "设备名 '" + std::string(out) + "'，长度 " + std::to_string(length), printable);
+    }
+    if (truncated) {
+        out[0] = 0;
     }
 }
 

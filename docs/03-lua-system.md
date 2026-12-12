@@ -36,8 +36,8 @@ Lua 的主题名和 SDK 一致：`native.<类名>`、`query.<类名>` 和语义�
 负载 `ev` 是 userdata，**只在回调执行期间有效**，回调返回后任何访问都报错：
 
 - `ev.<字段>` 读主题的字段，读未知字段报错。指针字段里的 Hero、Monster 转成 actor 句柄；`effect.pre/post` 的 `effect` 是 effect 句柄（按 `effect_name`），`skill.pre/post` 的 `skill` 是技能句柄（`combat.skill_from_pointer`，不在执行者职业的技能表里时是 `nil`）；其余指针（raid、inventory、item……）是 `nil`。延迟事件的指针字段都是 `nil`，只有 `buff.*` 的 `actor` 按 `actor_kind`、`actor_id` 找回句柄。`buff.*` 里 Lua Mod 加的条目，`plugin` 是 `"DDLua"`，`tag` 是 `"<mod id>:<tag>"`。
-- `.pre` 主题和 `query.*` 的可写字段用赋值写，类型必须一致：整数字段收整数（或值为整数的浮点数），数字字段收有限数，布尔字段收布尔。字符串和指针字段 Lua 不能写。`skill.pre` 从 P4 起全部只读（hook 点在游戏分派之后，见 [ADR 0033](adr/0033-skill-pre-read-only.md)；主题不可写，`ev.writable` 为 `false`），`damage.final` 的 `absorb` 可写。写只读字段、只读主题、延迟事件都报错。
-- 数字字段在游戏里是 `float` 或 `int32`：超出这个宽度的值（绝对值超过约 3.4e38 的数，比如 `ev.damage = ev.damage * 1e38`；`int32` 以外的整数，比如 `ev.interest = 3e9`）由 DDCore 拒绝（`DD_EV_E_RANGE`），Lua 报「超出范围」，字段保持原值。native 插件经过同一个 `events` 服务，同样受限。
+- `.pre` 主题和 `query.*` 的可写字段用赋值写，类型必须一致：整数字段收整数（或值为整数的浮点数），数字字段收有限数，布尔字段收布尔。字符串和指针字段 Lua 不能写。`query.TownGoldInterestBuffQuery` 的 `interest` 从 U1 第四轮修复续起只读（游戏没有这个 Query 的派发点，DDCore 不再把它当可写字段；这个主题本来就不可用）。`skill.pre` 从 P4 起全部只读（hook 点在游戏分派之后，见 [ADR 0033](adr/0033-skill-pre-read-only.md)；主题不可写，`ev.writable` 为 `false`），`damage.final` 的 `absorb` 可写。写只读字段、只读主题、延迟事件都报错。
+- 数字字段在游戏里是 `float` 或 `int32`：超出这个宽度的值（绝对值超过约 3.4e38 的数，比如 `ev.damage = ev.damage * 1e38`；`int32` 以外的整数，比如 `query.CampingPointBuffQuery` 的 `ev.points = 3e9`）由 DDCore 拒绝（`DD_EV_E_RANGE`），Lua 报「超出范围」，字段保持原值。native 插件经过同一个 `events` 服务，同样受限。
 - 元信息 `ev.topic`、`ev.deferred`（加载线程上发生、排队到主线程派发的延迟事件：只读、不能取消）、`ev.cancelled`、`ev.writable`；主题自己的同名字段优先（`damage.post` 有 `cancelled` 字段）。
 - `ev:cancel()` 只对 `damage.pre`（伤害按 0 结算）和 `effect.pre`（跳过这个目标）有效，别的主题和延迟事件报错。PvP 对局中 `.pre` 和 `query.*` 的订阅不派发（[ADR 0011](adr/0011-pvp-no-mutating-dispatch.md)）。
 

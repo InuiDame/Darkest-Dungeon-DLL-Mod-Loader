@@ -272,11 +272,27 @@ bool G_ParseEffects(void* fn, const char* path)
     }
 }
 
-// 把定义的 POD 字段写进库里的 Instance（字符串字段同时写哈希）
-void PutText(std::uint8_t* p, std::size_t offset, std::size_t hashOffset, const char (&text)[DD_COMBAT_TEXT])
+// 写 Instance 的 char 数组时的护栏（U1 第四轮修复续 FI，fh-report 第 3.2 节）：写入长度不越过同一个 Instance 里紧跟着的、运行时核对过
+// 偏移的字段（字符串自己的哈希：InstSubHash、InstIdHash、InstRuleHash）。GameTextCap 比到哈希的距离大时（清单的值错了）只写到距离以内；
+// 距离小于 GameTextCap 时 buff_define 停用（DoDefine），不截断写
+constexpr std::size_t TextRoom(std::size_t offset, std::size_t hashOffset)
 {
-    std::memset(p + offset, 0, DD_COMBAT_TEXT);
-    const std::size_t n = strnlen(text, DD_COMBAT_TEXT - 1);
+    return hashOffset > offset ? (std::min)(kGameTextCap, hashOffset - offset) : 0;
+}
+constexpr std::size_t kInstSubTypeRoom = TextRoom(kInstSubType, kInstSubHash);
+constexpr std::size_t kInstIdRoom = TextRoom(kInstId, kInstIdHash);
+constexpr std::size_t kInstRuleStringRoom = TextRoom(kInstRuleString, kInstRuleHash);
+constexpr bool kInstTextFits = kInstSubTypeRoom == kGameTextCap && kInstIdRoom == kGameTextCap && kInstRuleStringRoom == kGameTextCap;
+
+// 把定义的 POD 字段写进库里的 Instance（字符串字段同时写哈希）。room 是这个字段能写的字节数（TextRoom），最多写 room - 1 个字符和结尾的 0
+void PutText(std::uint8_t* p, std::size_t offset, std::size_t hashOffset, std::size_t room, const char (&text)[DD_COMBAT_TEXT])
+{
+    if (room == 0) {
+        return;
+    }
+    const std::size_t cap = (std::min)(room, static_cast<std::size_t>(DD_COMBAT_TEXT));
+    std::memset(p + offset, 0, cap);
+    const std::size_t n = strnlen(text, cap - 1);
     std::memcpy(p + offset, text, n);
     const std::uint32_t h = GameHash(std::string_view(text, n));
     std::memcpy(p + hashOffset, &h, 4);
@@ -287,7 +303,7 @@ bool G_FillDefinition(std::uintptr_t inst, const DDBuffDef* def)
     __try {
         auto* p = reinterpret_cast<std::uint8_t*>(inst);
         std::memcpy(p + kInstStat, &def->stat_type, 4);
-        PutText(p, kInstSubType, kInstSubHash, def->stat_sub_type);
+        PutText(p, kInstSubType, kInstSubHash, kInstSubTypeRoom, def->stat_sub_type);
         std::memcpy(p + kInstAmount, &def->amount, 4);
         std::memcpy(p + kInstDuration, &def->duration, 4);
         std::memcpy(p + kInstDurationType, &def->duration_type, 4);
@@ -295,13 +311,13 @@ bool G_FillDefinition(std::uintptr_t inst, const DDBuffDef* def)
         std::memcpy(p + kInstSourceData, &def->sourcedata, 4);
         std::memcpy(p + kInstRule, &def->rule_type, 4);
         p[kInstFalseRule] = def->is_false_rule ? 1 : 0;
-        PutText(p, kInstId, kInstIdHash, def->id);
+        PutText(p, kInstId, kInstIdHash, kInstIdRoom, def->id);
         const std::int32_t zero = 0;
         std::memcpy(p + kInstTarget, &zero, 4);
         p[kInstRemoveInactive] = def->remove_if_not_active ? 1 : 0;
         p[kInstRemoveBattle] = def->remove_on_battle_complete ? 1 : 0;
         std::memcpy(p + kInstRuleFloat, &def->rule_float, 4);
-        PutText(p, kInstRuleString, kInstRuleHash, def->rule_string);
+        PutText(p, kInstRuleString, kInstRuleHash, kInstRuleStringRoom, def->rule_string);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -322,7 +338,21 @@ struct RemovePredicate {
     const std::uint32_t* guids;  // 升序
     std::size_t guidCount;
     std::uint32_t hits;
+    std::uintptr_t actor;    // 护栏用：参数要是这个 actor 的 buff 表里的元素
 };
+// _Do_call 的护栏（U1 第四轮修复续 FI，ProtoStdFuncDoCall）：游戏（5C46D0，RemoveIf）对 actor+ActorBuffGroup 的 vector 里每个元素调用
+// 谓词，rdx 是元素的地址（first + i * BuffEntrySize）。原型变了时我们拿到的 this 或参数不对，按它读会读错、按错的结果删除 buff。所以先核对：
+// this 是 DoRemove 正在用的谓词，参数在这个 actor 的 buff 表 [first, last) 里、和 first 差 BuffEntrySize 的整数倍。不成立时返回「不匹配」
+// （不删），记下来，DoRemove 之后停用 buff_remove
+thread_local const void* t_activePred = nullptr;
+thread_local bool t_predGuardTripped = false;
+
+bool EntryInActorTable(std::uintptr_t actor, const std::uint8_t* entry)
+{
+    std::uintptr_t first = 0, last = 0;
+    const auto at = reinterpret_cast<std::uintptr_t>(entry);
+    return actor && ReadVector(actor + kActorBuffGroup, &first, &last) && first && at >= first && at < last && (at - first) % kBuffEntrySize == 0;
+}
 
 void* __fastcall PredCopy(RemovePredicate* self, void*)
 {
@@ -334,6 +364,10 @@ void* __fastcall PredMove(RemovePredicate* self, void*)
 }
 bool __fastcall PredDoCall(RemovePredicate* self, const std::uint8_t* entry)
 {
+    if (!self || self != t_activePred || !EntryInActorTable(self->actor, entry)) {
+        t_predGuardTripped = true;  // 护栏：this 或参数对不上，不读、不删
+        return false;
+    }
     bool hit = false;
     switch (self->mode) {
     case DD_BUFF_BY_GUID:
@@ -885,7 +919,7 @@ struct Combat::Impl {
         }
         PruneTags(r.actor, actor);
         std::vector<std::uint32_t> guids;
-        RemovePredicate pred{ kPredVtable, r.spec.match, 0, r.spec.source, nullptr, 0, 0 };
+        RemovePredicate pred{ kPredVtable, r.spec.match, 0, r.spec.source, nullptr, 0, 0, actor };
         switch (r.spec.match) {
         case DD_BUFF_BY_GUID:
             guids.push_back(r.spec.guid);
@@ -921,13 +955,29 @@ struct Combat::Impl {
         {
             std::vector<std::uint32_t> hits;
             std::vector<std::uint32_t>* outer = t_pluginHits;
+            const void* outerPred = t_activePred;
             t_pluginHits = &hits;
+            t_activePred = &pred;
+            t_predGuardTripped = false;
             GameCall call;
             ok = G_RemoveBuffs(actor, function, &removed);
             t_pluginHits = outer;
+            t_activePred = outerPred;
+        }
+        if (t_predGuardTripped) {
+            // _Do_call 的护栏（U1 第四轮修复续 FI）：谓词收到的 this 或参数不对（ProtoStdFuncDoCall 可能变了），谓词一律答「不匹配」，停用
+            t_predGuardTripped = false;
+            Log(DD_LOG_ERROR, "combat：游戏调用删除谓词时 this 或参数对不上（不是这个 actor 的 buff 表里的元素；ProtoStdFuncDoCall 可能变了），"
+                "这次什么都没删，buff_remove 停用");
+            cand::Record("ProtoStdFuncDoCall", "predicate_arg_in_table", "删除谓词收到的参数不是这个 actor 的 buff 表里的元素", false);
+            removeDisabled = true;
+            return Fail(DD_COMBAT_E_UNAVAILABLE, "buff_remove 已停用：游戏调用删除谓词时参数对不上（ProtoStdFuncDoCall 可能变了）");
         }
         if (!ok) {
             return Fail(DD_COMBAT_E_GAME, "调用槽位 14 删除 buff 时出了异常");
+        }
+        if (cand::Active() && entriesBefore > 0) {  // 表里有元素时游戏对每个元素都调了谓词
+            cand::Record("ProtoStdFuncDoCall", "predicate_arg_in_table", "删除谓词收到的参数都是这个 actor 的 buff 表里的元素（first + i * BuffEntrySize）", true);
         }
         bool slackClean = true;
         for (std::size_t i = kStdFunctionSize; i < sizeof(function); ++i) {
@@ -957,6 +1007,10 @@ struct Combat::Impl {
 
     Outcome DoDefine(std::uint32_t owner, const DDBuffDef& def)
     {
+        if constexpr (!kInstTextFits) {
+            // 护栏（U1 第四轮修复续 FI）：清单里 Instance 的字符串字段到它的哈希不够 GameTextCap 字节，写满会越过哈希，宁可停用
+            return Fail(DD_COMBAT_E_UNAVAILABLE, "buff_define 已停用：Instance 的字符串字段到它的哈希不足 GameTextCap 字节（清单的值对不上）");
+        }
         if (!deps.addr->buffLibrary || !deps.addr->buffLibraryIndex) {
             return Fail(DD_COMBAT_E_UNAVAILABLE, "特征码 BuffLibrary/BuffLibraryIndex 缺失");
         }
