@@ -1,0 +1,13 @@
+{
+  "base": "b0e186403feb958312b5ba68ea70385a7afb4e3b",
+  "win32": {
+    "version": "2026.12.12-preview.1",
+    "target": "Darkest Dungeon Steam Win32",
+    "exe_sha1": "d9b347315321302f8220b626181a6f55e6496992"
+  },
+  "black-reliquary": {
+    "version": "2026.12.12-observer.1",
+    "target": "Black Reliquary Steam Win32",
+    "exe_sha1": "d77672b374511540b11164ec78f46dc13991a437"
+  }
+}
