@@ -15,6 +15,7 @@
 #include "../common/diag_text.h"
 #include "../common/dll_config.h"
 #include "../common/pe_exports.h"
+#include "../common/pe_imports.h"
 #include "seh_capture.h"
 
 #pragma comment(lib, "shlwapi.lib")
@@ -314,6 +315,28 @@ static std::wstring FormatWinError(DWORD error) {
     return text;
 }
 
+// path 的导入表里的 name 能不能找到。查找范围和加载它时（SetDllDirectoryW 指向它所在的目录）系统会找的一样：已经载入进程的同名
+// 模块，然后按顺序找 exe 所在目录、它自己的目录、System32、Windows 目录、PATH。只用来给错误码 126 补充说明，宁可漏报不误报
+static bool ImportCanBeFound(const std::wstring& name, const std::wstring& dllDir) {
+    // API Set（api-ms-win-*、ext-ms-*）由系统映射到真正的 DLL，磁盘上多半没有同名文件
+    if (_wcsnicmp(name.c_str(), L"api-ms-win-", 11) == 0 || _wcsnicmp(name.c_str(), L"ext-ms-", 7) == 0) return true;
+    if (GetModuleHandleW(name.c_str())) return true;
+
+    wchar_t systemDir[MAX_PATH] = {};
+    wchar_t windowsDir[MAX_PATH] = {};
+    GetSystemDirectoryW(systemDir, MAX_PATH);
+    GetWindowsDirectoryW(windowsDir, MAX_PATH);
+    std::wstring dirs = GetModuleDirectory(GetModuleHandleW(nullptr)) + L";" + dllDir + L";" + systemDir + L";" + windowsDir;
+    const DWORD envSize = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (envSize > 1) {
+        std::wstring env(envSize, L'\0');
+        env.resize(GetEnvironmentVariableW(L"PATH", &env[0], envSize));
+        dirs += L";" + env;
+    }
+    wchar_t found[MAX_PATH] = {};
+    return SearchPathW(dirs.c_str(), name.c_str(), L".dll", MAX_PATH, found, nullptr) != 0;
+}
+
 // 错误码 126 最常见的原因是依赖 DLL 缺失。只读 PE 导入表，不运行 DLL。
 static std::vector<std::wstring> FindMissingImports(const std::wstring& path) {
     std::vector<std::wstring> missing;
@@ -330,62 +353,13 @@ static std::vector<std::wstring> FindMissingImports(const std::wstring& path) {
     }
     std::fclose(file);
 
-    auto read32 = [&](std::size_t at) -> std::uint32_t {
-        if (at + 4 > bytes.size()) return 0;
-        std::uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) v |= static_cast<std::uint32_t>(bytes[at + i]) << (8 * i);
-        return v;
-    };
-    if (bytes.size() < 0x40 || bytes[0] != L'M' || bytes[1] != L'Z') return missing;
-    const std::size_t pe = read32(0x3c);
-    if (pe + 24 > bytes.size() || bytes[pe] != L'P' || bytes[pe + 1] != L'E') return missing;
-
-    const std::uint16_t sections = static_cast<std::uint16_t>(read32(pe + 6) & 0xFFFF);
-    const std::uint16_t optionalSize = static_cast<std::uint16_t>((read32(pe + 20) >> 16) & 0xFFFF);
-    const std::size_t optional = pe + 24;
-    if (optional + optionalSize > bytes.size() || read32(optional) != 0x20b) return missing;
-    const std::size_t importDir = optional + 112;  // PE32+ DataDirectory[1]
-    const std::uint32_t importRva = read32(importDir);
-    const std::uint32_t importSize = read32(importDir + 4);
-    if (!importRva || !importSize) return missing;
-
-    auto rvaToOffset = [&](std::uint32_t rva) -> std::size_t {
-        const std::size_t table = optional + optionalSize;
-        for (std::uint16_t i = 0; i < sections; ++i) {
-            const std::size_t entry = table + static_cast<std::size_t>(i) * 40;
-            if (entry + 40 > bytes.size()) break;
-            const std::uint32_t va = read32(entry + 12);
-            const std::uint32_t rawSize = read32(entry + 16);
-            const std::uint32_t rawPtr = read32(entry + 20);
-            if (rva >= va && rva < va + rawSize) {
-                return static_cast<std::size_t>(rawPtr) + (rva - va);
-            }
-        }
-        return 0;
-    };
-
     std::wstring dir = path;
     const std::size_t slash = dir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) dir.resize(slash);
-    wchar_t systemDir[MAX_PATH] = {};
-    GetSystemDirectoryW(systemDir, MAX_PATH);
-
-    for (std::uint32_t delta = 0; delta < importSize; delta += 20) {
-        const std::size_t at = rvaToOffset(importRva + delta);
-        if (!at || at + 20 > bytes.size()) break;
-        const std::uint32_t nameRva = read32(at + 12);
-        if (!nameRva) break;
-        const std::size_t nameAt = rvaToOffset(nameRva);
-        if (!nameAt || nameAt >= bytes.size()) continue;
+    for (const std::string& import : dd::common::PeImportNames(bytes.data(), bytes.size())) {
         std::wstring name;
-        for (std::size_t i = nameAt; i < bytes.size() && bytes[i]; ++i) {
-            name.push_back(static_cast<wchar_t>(bytes[i]));
-        }
-        if (name.empty()) continue;
-        if (!PathFileExistsW((dir + L"\\" + name).c_str()) &&
-            !PathFileExistsW((std::wstring(systemDir) + L"\\" + name).c_str())) {
-            missing.push_back(name);
-        }
+        for (const char c : import) name.push_back(static_cast<unsigned char>(c));
+        if (!ImportCanBeFound(name, dir)) missing.push_back(name);
     }
     return missing;
 }
@@ -448,6 +422,8 @@ static bool IsExcludedDll(const std::wstring& fileName) {
 
 // ---------- 配置文件 ----------
 static dd::common::DllConfig g_dllConfig;
+// 行序 = GUI 调整后的加载顺序。未列出的 DLL 一律不加载，所以顺序表与启用表同源。
+static dd::common::DllConfigOrder g_dllOrder;
 
 static void LoadConfig(const std::wstring& path) {
     std::size_t count = 0;
@@ -456,7 +432,62 @@ static void LoadConfig(const std::wstring& path) {
         LogWarn(L"配置", L"未找到 " + path + L"，所有非内置 DLL 默认不加载（需在 GUI 中启用）。");
         return;
     }
-    LogInfo(L"配置", L"读取 " + std::to_wstring(count) + L" 条启用规则：" + path);
+    dd::common::LoadDllConfigOrder(path, g_dllOrder);
+    LogInfo(L"配置", L"读取 " + std::to_wstring(count) + L" 条启用规则：" + path +
+        L"，加载顺序 " + std::to_wstring(g_dllOrder.paths.size()) + L" 项（按 cfg 行序）");
+}
+
+// 待加载项：先收集、后按 cfg 行序排序。directory 用于还原 SetDllDirectory。
+struct PendingDll {
+    std::wstring fullPath;
+    std::wstring directory;
+    std::wstring fileName;
+};
+static std::vector<PendingDll> g_pending;
+
+// 实际加载一个 DLL；forceLoad=true 是 DD Mod Lib 的预制 DLL，保持原有的立即加载语义。
+static void LoadOneDll(const std::wstring& fullPath, const std::wstring& directory,
+    const std::wstring& fileName, bool forceLoad)
+{
+    std::wstring oldDir;
+    DWORD oldDirLen = GetDllDirectoryW(0, nullptr);
+    if (oldDirLen > 0) {
+        oldDir.resize(oldDirLen);
+        GetDllDirectoryW(oldDirLen, &oldDir[0]);
+    }
+
+    SetDllDirectoryW(directory.c_str());
+    HMODULE hMod = LoadLibraryW(fullPath.c_str());
+    DWORD err = GetLastError();
+
+    if (oldDir.empty()) SetDllDirectoryW(nullptr);
+    else SetDllDirectoryW(oldDir.c_str());
+
+    if (hMod) {
+        g_loadedCount++;
+        if (forceLoad) g_forceLoadedNames.insert(ToLowerName(fileName));
+        LogInfo(L"加载", L"加载成功 -> " + fullPath);
+    }
+    else {
+        g_failedCount++;
+        const std::wstring detail = DescribeLoadFailure(fullPath, err);
+        LogError(L"加载", L"加载失败 -> " + fullPath + L"（" + detail + L"）");
+        g_diag.failures.push_back(fileName + L"：" + detail);
+    }
+}
+
+// 按 cfg 行序加载收集到的普通 DLL。未在 cfg 里的不会进 g_pending（扫描时已跳过）。
+static void LoadPendingDlls()
+{
+    std::stable_sort(g_pending.begin(), g_pending.end(),
+        [](const PendingDll& a, const PendingDll& b) {
+            return g_dllOrder.Find(a.fullPath) < g_dllOrder.Find(b.fullPath);
+        });
+    for (const auto& p : g_pending) {
+        LoadOneDll(p.fullPath, p.directory, p.fileName, false);
+    }
+    LogInfo(L"加载", L"按 DDModLoader.cfg 行序加载 " + std::to_wstring(g_pending.size()) + L" 个 DLL");
+    g_pending.clear();
 }
 
 // ===================== 扫描加载（修改）=====================
@@ -527,32 +558,11 @@ static void ScanAndLoadDLLs(const std::wstring& directory,
 
             if (forceLoad) {
                 Log(L"强制加载前置 DLL -> " + fullPath);
-            }
-
-            std::wstring oldDir;
-            DWORD oldDirLen = GetDllDirectoryW(0, nullptr);
-            if (oldDirLen > 0) {
-                oldDir.resize(oldDirLen);
-                GetDllDirectoryW(oldDirLen, &oldDir[0]);
-            }
-
-            SetDllDirectoryW(directory.c_str());
-            HMODULE hMod = LoadLibraryW(fullPath.c_str());
-            DWORD err = GetLastError();
-
-            if (oldDir.empty()) SetDllDirectoryW(nullptr);
-            else SetDllDirectoryW(oldDir.c_str());
-
-            if (hMod) {
-                g_loadedCount++;
-                if (forceLoad) g_forceLoadedNames.insert(ToLowerName(fd.cFileName));
-                LogInfo(L"加载", L"加载成功 -> " + fullPath);
+                LoadOneDll(fullPath, directory, fd.cFileName, true);
             }
             else {
-                g_failedCount++;
-                const std::wstring detail = DescribeLoadFailure(fullPath, err);
-                LogError(L"加载", L"加载失败 -> " + fullPath + L"（" + detail + L"）");
-                g_diag.failures.push_back(std::wstring(fd.cFileName) + L"：" + detail);
+                // 非内置 DLL 不在扫描现场加载：先收集，所有目录扫完后按 cfg 行序统一加载
+                g_pending.push_back({ fullPath, directory, fd.cFileName });
             }
         }
     } while (FindNextFileW(hFind, &fd));
@@ -639,6 +649,9 @@ static DWORD WINAPI ModLoaderThread(LPVOID lpParam) {
         ScanAndLoadDLLs(d);
     }
 
+    // 扫描完成，按 GUI 保存的 cfg 行序加载非内置 DLL
+    LoadPendingDlls();
+
     const std::wstring summary = L"旧式 DLL 扫描完成：成功 " + std::to_wstring(g_loadedCount) +
         L"，失败 " + std::to_wstring(g_failedCount) + L"，未启用 " + std::to_wstring(g_diag.skipped);
     if (g_diag.failures.empty()) {
@@ -664,9 +677,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         std::wstring gameRoot = GetGameRootFromBinDir(binDir);
         LogInit(GetDataDir(gameRoot, L"log") + L"\\DDModLoader.log");
         LogInfo(L"诊断", L"========== DDModLoader 启动 ==========");
-        LogInfo(L"诊断", L"运行标识 " + g_runId + L"，加载器版本 " +
-            std::wstring(DD_LOADER_VERSION,
-                DD_LOADER_VERSION + std::char_traits<char>::length(DD_LOADER_VERSION)));
+        // 两处字符串字面量不保证是同一个地址（没有开字符串合并的构建里不是），区间的首尾要取自同一个数组
+        static const char version[] = DD_LOADER_VERSION;
+        LogInfo(L"诊断", L"运行标识 " + g_runId + L"，加载器版本 " + std::wstring(version, version + sizeof(version) - 1));
         LoadConfig(GetDataDir(gameRoot, L"cfg") + L"\\DDModLoader.cfg");
 
         // DllMain 持有加载器锁，这里只做内存补丁，加载 DDCore 等主线程进入 CreateAppSystems 时再做

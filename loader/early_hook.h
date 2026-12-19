@@ -239,7 +239,8 @@ extern "C" void* __fastcall DDEarly_CreateAppSystemsDetour(void* a1) {
         g_diag.core = L"启动异常（已隔离）";
         LogError(L"DDCore", L"DDCore 启动时发生异常，已隔离，游戏继续运行");
     } else if (!outcome.core && outcome.missingFile) {
-        // 正式安装的常态：DD Mod Lib 里没有 DDCore.dll（审核 D 的 D3-N2：原来每次启动写一条 ERROR，排错时像是出了问题）
+        // 安装包从 2026-12-12 起带 DDCore.dll；老安装包、只换了 dbghelp.dll 的安装、rig.py 的 formal 方案里没有它，
+        // 没有新协议插件时不需要它，所以是 INFO（审核 D 的 D3-N2）
         g_diag.core = L"未安装";
         LogInfo(L"DDCore", L"DD Mod Lib 里没有 DDCore.dll，不启动新协议功能（没有新协议插件时不需要它）");
     } else if (!outcome.core) {

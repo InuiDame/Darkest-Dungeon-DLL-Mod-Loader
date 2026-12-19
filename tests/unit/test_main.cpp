@@ -1,7 +1,7 @@
 // 不依赖游戏的单元测试：依赖排序、ABI 协商、PE 导出解析、入口解码、hook 链（假函数）、
 // 任务队列、生命周期订阅、状态机判定（含探索序号）、actor 句柄的解析（假内存布局）、combat 逻辑、persist 旁路
 // （格式、合并、原子写入、一致性判断、backup 同步、标签表）、布局核对（映像、扫描、依据、停用策略、组规则）、内置主题的
-// 「写」归类（事件系统、combat、persist 的主题注册代码，地址全空）。
+// 「写」归类（事件系统、combat、persist 的主题注册代码，地址全空）。护栏、候选版本的判断规则、插件发现在 guard_tests.cpp。
 // 运行：xmake build dd_core_tests && xmake run dd_core_tests [DLL 目录]
 // 给出 DLL 目录时额外校验真实构建出来的 DLL 的协议判定。
 
@@ -33,6 +33,7 @@
 #include "../../core/src/persist/store.h"
 #include "../../core/src/runtime/lifecycle.h"
 #include "../../core/src/runtime/task_queue.h"
+#include "guard_tests.h"
 
 #include <windows.h>
 
@@ -51,6 +52,7 @@
 
 static int g_checks = 0;
 static int g_failures = 0;
+static int g_skipped = 0;  // 缺条件没有跑的组数，写进最后一行：跳过时不能看起来像全部通过
 
 #define CHECK(cond)                                                               \
     do {                                                                          \
@@ -283,6 +285,7 @@ static void TestPeExports(const char* artifactDir)
         CHECK(!dd::common::DllIsNewProtocol(L"C:\\Windows\\System32\\kernel32.dll"));
         CHECK(!dd::common::DllIsNewProtocol(L"C:\\no\\such\\file.dll"));
     } else {
+        ++g_skipped;
         std::printf("  （跳过真实 DLL 判定，未给出 DLL 目录）\n");
     }
 }
@@ -3379,7 +3382,7 @@ void TestPolicy()
         CHECK(gate.Reason(Dep::EventsNative).find("ProtoListenerAdd") != std::string::npos);
         // 主题：第二个参数是「写」（可写、可取消、背后装 hook 或改虚表槽）。审核 A 的 S2：只读的 stress.post 背后改虚表槽 36，
         // 它的原型没有静态依据，也停
-        CHECK(gate.TopicOff("query.IsDisabledQuery", true, nullptr));   // Query 负载没有静态依据，回调能写回
+        CHECK(gate.TopicOff("query.IsDisabledQuery", true, nullptr));   // Query 的注册和负载（QueryPayloadFields 等 topic:query.*）有 NONE 项，回调能写回
         CHECK(gate.TopicOff("stress.pre", true, nullptr) && gate.TopicOff("stress.post", true, nullptr));
         CHECK(gate.TopicOff("hit.post", true, nullptr) && gate.TopicOff("damage.pre", true, nullptr) && gate.TopicOff("damage.final", true, nullptr));
         CHECK(gate.TopicOff("buff.tick", true, nullptr) && gate.TopicOff("battle.round.start", true, nullptr));
@@ -3778,6 +3781,37 @@ static void TestDllConfig()
     CHECK(!listed);
 }
 
+static void TestDllConfigOrder()
+{
+    wchar_t tempDir[MAX_PATH] = {};
+    CHECK(GetTempPathW(MAX_PATH, tempDir) != 0);
+    const std::wstring path = std::wstring(tempDir) + L"dd_config_order_test_" +
+        std::to_wstring(GetCurrentProcessId()) + L".cfg";
+    {
+        FILE* file = nullptr;
+        if (_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") == 0 && file) {
+            fwprintf(file, L"1|D:/Games/Mods/Third.dll\r\n");
+            fwprintf(file, L"0|D:\\Games\\Mods\\First\\aaa.dll\r\n");
+            fwprintf(file, L"1|d:/games/mods/THIRD.DLL\r\n");  // 重复：保留首次位置
+            fwprintf(file, L"1|D:\\Games\\Mods\\Second.dll\r\n");
+            fwprintf(file, L"bad line\r\n");
+            fclose(file);
+        }
+    }
+
+    dd::common::DllConfigOrder order;
+    std::size_t count = 0;
+    CHECK(dd::common::LoadDllConfigOrder(path, order, &count));
+    CHECK(count == 4);
+    CHECK(order.paths.size() == 3);
+    CHECK(order.paths[0] == L"d:\\games\\mods\\third.dll");
+    CHECK(order.paths[1] == L"d:\\games\\mods\\first\\aaa.dll");
+    CHECK(order.paths[2] == L"d:\\games\\mods\\second.dll");
+    CHECK(order.Find(L"D:/Games/Mods/Second.dll") == 2);
+    CHECK(order.Find(L"D:\\Games\\Mods\\New.dll") == (std::numeric_limits<std::size_t>::max)());
+    CHECK(_wremove(path.c_str()) == 0);
+}
+
 static void TestDiagText()
 {
     std::wstring module;
@@ -3993,6 +4027,7 @@ void TestVersionLocate()
     for (const Known& known : { Known{ kSteamExe, 0x416DBB, 0x444CB0 }, Known{ kNoSteamExe, 0x4065F1, 0x432E90 } }) {
         std::vector<std::uint8_t> mem;
         if (!FileExists(known.path) || !MapExe(known.path, &mem)) {
+            ++g_skipped;
             std::printf("  （跳过：没有 %ls）\n", known.path);
             continue;
         }
@@ -4053,6 +4088,7 @@ void TestDiscoveryCfg()
     dir.resize(dir.find_last_of(L"\\/"));
     const std::wstring plugin = dir + L"\\test_events.dll";  // 新协议插件（构建目录里的真文件）
     if (!FileExists(plugin)) {
+        ++g_skipped;
         std::printf("  （跳过：构建目录里没有 test_events.dll，先 xmake build test_events）\n");
         return;
     }
@@ -4093,8 +4129,8 @@ void TestDiscoveryCfg()
     CHECK(result.candidates.size() == 2);
     CHECK(has(forced, true));
     CHECK(has(enabled, false));
-    CHECK(!has(disabled, false) && noted(L"配置已禁用", disabled));
-    CHECK(!has(unlisted, false) && noted(L"未在 GUI 中启用", unlisted));
+    CHECK(!has(disabled, false) && !has(unlisted, false));  // 「跳过（未启用）」由加载器的日志写，DDCore 不枚举目录，看不到它们
+    CHECK(noted(L"发现新协议插件", enabled) && !noted(L"", disabled) && !noted(L"", unlisted));
     for (const auto& path : { forced, enabled, disabled, unlisted }) {
         DeleteFileW(path.c_str());
     }
@@ -4115,6 +4151,7 @@ void TestResolveUsable()
     namespace game = ddc::game;
     namespace chk = ddc::game::check;
     if (!FileExists(kSteamExe)) {
+        ++g_skipped;
         std::printf("  （跳过：没有 %ls）\n", kSteamExe);
         return;
     }
@@ -4176,6 +4213,7 @@ int main(int argc, char** argv)
     SetConsoleOutputCP(CP_UTF8);
     std::printf("== DLL 启用配置\n");
     TestDllConfig();
+    TestDllConfigOrder();
     std::printf("== 日志诊断文本\n");
     TestDiagText();
     std::printf("== 依赖排序\n");
@@ -4210,7 +4248,11 @@ int main(int argc, char** argv)
     layoutchecktest::Run();
     std::printf("== 加载器（SEH、版本号跳板和清单核对、插件发现的 cfg、Resolve）\n");
     loadertest::Run();
+    const guardtest::Totals guards = guardtest::Run();
+    g_checks += guards.checks;
+    g_failures += guards.failures;
+    g_skipped += guards.skipped;
 
-    std::printf("\n%d 项检查，失败 %d\n", g_checks, g_failures);
+    std::printf("\n%d 项检查，失败 %d，跳过 %d 组\n", g_checks, g_failures, g_skipped);
     return g_failures == 0 ? 0 : 1;
 }
