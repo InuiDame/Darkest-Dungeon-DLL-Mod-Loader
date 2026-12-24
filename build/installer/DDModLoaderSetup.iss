@@ -1,12 +1,21 @@
-#define MyAppNameEn "Darkest Dungeon Mod Loader"
-#define MyAppNameZh "暗黑地牢 MOD 加载器"
-#define MyAppNameKo "다크에스트 던전 MOD 로더"
-#define MyAppNameJa "ダークエスト・ダンジョン MOD ローダー"
-#define MyAppNameDe "Darkest Dungeon MOD-Loader"
-#define MyAppNameFr "Chargeur de MOD de Darkest Dungeon"
+; 打包步骤（在 guest 上，用户做）：
+;   1. 重新构建一次加载器和 DDCore（xmake build DDModLoader DDCore DDModLoaderGUI），记下加载器版本号（日志里的「加载器版本」，
+;      也是 build/loader_build_counter.txt 里的日期加次数，例如 2026.12.22.1）。每次打包都要重新构建，版本号才分得清是哪个包
+;   2. 把 DDModLoader.dll、DDModLoaderGUI.exe、DDCore.dll 换进 Inno Setup 目录，这个脚本也复制过去
+;   3. ISCC /DMyAppVersion=<加载器版本号> DDModLoaderSetup.iss
+; 改过脚本以后先跑 installer/test_installer.py（build、run）
+; 默认版本号，不传参数也能编译；正式打包建议用 ISCC /DMyAppVersion=<加载器版本号> 显式传入
 #ifndef MyAppVersion
   #define MyAppVersion "2026.12.19.1"
 #endif
+
+#define MyAppNameEn "Darkest Dungeon Mod Loader"
+#define MyAppNameZh "暗黑地牢 MOD 加载器"
+; 韩文、日文的游戏名照游戏自己的写法（localization\arena_base.string_table.xml、miscellaneous.string_table.xml）
+#define MyAppNameKo "다키스트 던전 MOD 로더"
+#define MyAppNameJa "ダーケスト・ダンジョン MOD ローダー"
+#define MyAppNameDe "Darkest Dungeon MOD-Loader"
+#define MyAppNameFr "Chargeur de MOD de Darkest Dungeon"
 #define MyAppPublisher "InuiDame"
 #define MyAppCopyright "Copyright (C) 2026 InuiDame"
 #define MyAppExeName "DDModLoaderGUI.exe"
@@ -14,16 +23,18 @@
 [Setup]
 ; 要求管理员权限（必须，否则无法写入 Program Files）
 PrivilegesRequired=admin
+; AppId 决定升级时认不认得上次装的。以前没有写，Inno 用随语言变的 AppName 代替，换一种语言升级就多出一个卸载程序。
+; 写成原来的中文名，可以接上中文安装的记录；其余语言的旧记录由 RemoveOldUninstallers 清理。以后不要改
+AppId=暗黑地牢 MOD 加载器
 AppName={code:GetLocalizedAppName}
 AppVersion={#MyAppVersion}
-AppPublisher={#MyAppPublisher}
-; 输出安装文件的 Windows 版本信息资源（文件版本、产品名称、文件说明、版权）
 VersionInfoVersion={#MyAppVersion}
 VersionInfoProductVersion={#MyAppVersion}
 VersionInfoProductName=暗黑地牢 MOD 加载器
 VersionInfoDescription=暗黑地牢 MOD 加载器安装程序
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoCopyright={#MyAppCopyright}
+AppPublisher={#MyAppPublisher}
 UsePreviousLanguage=no
 ; 默认安装到游戏根目录下的 DDModLoader 文件夹
 DefaultDirName={code:GetGameRoot}\DDModLoader
@@ -55,6 +66,7 @@ english.DD_GameRootCorrected=Automatically detected the game root folder:%n%1
 english.DD_DllNotFound=DDModLoader.dll was not found in the installation folder. Installation may be incomplete.
 english.DD_GameRunning=The file below is in use or cannot be written. Close the game (and the configuration tool), then try again.%n%n%1
 english.DD_LoaderWriteFailed=The mod loader could not be written, so mods will NOT load:%n%n%1%n%nReason: %2%n%nAntivirus software often blocks this file. Allow it (or add the game folder to the exclusion list), make sure the game is closed, then run this installer again.
+english.DD_LoaderBackupFailed=The mod loader was NOT installed, so mods will not load. This folder already has a dbghelp.dll that belongs to another program. It could not be backed up, so it was left as it is:%n%n%1%n%nReason: %2%n%nSee whether something named dbghelp.dll.bak is already there, or whether antivirus software blocked the copy. You can also move the original file somewhere else yourself. Then run this installer again.
 english.DD_LoaderRemoveFailed=The mod loader could not be removed. Close the game and delete this file yourself:%n%n%1
 english.DD_RestoreFailed=The original dbghelp.dll could not be put back (antivirus software may have blocked it). Please rename this file to dbghelp.dll yourself:%n%n%1
 english.DD_ShortcutName=Darkest Dungeon Mod Loader
@@ -69,6 +81,7 @@ chinesesimplified.DD_GameRootCorrected=已自动识别到游戏根目录：%n%1
 chinesesimplified.DD_DllNotFound=安装目录中未找到 DDModLoader.dll，安装可能不完整。
 chinesesimplified.DD_GameRunning=下面的文件正在使用，或者没有写入权限。请先退出游戏（和配置工具）再继续。%n%n%1
 chinesesimplified.DD_LoaderWriteFailed=加载器没有写进去，MOD 不会被加载：%n%n%1%n%n原因：%2%n%n这个文件经常被杀毒软件拦截。请在杀毒软件里放行（或者把游戏目录加入信任），确认游戏已经退出，再重新运行安装程序。
+chinesesimplified.DD_LoaderBackupFailed=加载器没有装进去，MOD 不会被加载。这个目录里已经有别的程序的 dbghelp.dll，没能先备份它，所以没有覆盖：%n%n%1%n%n原因：%2%n%n请看看旁边是不是有名叫 dbghelp.dll.bak 的东西占着位置，或者复制被杀毒软件拦截了；也可以自己把原来的文件移到别处。然后重新运行安装程序。
 chinesesimplified.DD_LoaderRemoveFailed=加载器没有删掉。请退出游戏，然后手动删除这个文件：%n%n%1
 chinesesimplified.DD_RestoreFailed=原来的 dbghelp.dll 没能放回去（可能被杀毒软件拦截）。请手动把下面这个文件改名为 dbghelp.dll：%n%n%1
 chinesesimplified.DD_ShortcutName=暗黑地牢 MOD 加载器
@@ -76,31 +89,33 @@ chinesesimplified.DD_LaunchApp=启动暗黑地牢 MOD 加载器
 
 ; ---- 한국어 ----
 korean.DD_ConfirmGameRootTitle=게임 폴더 확인
-korean.DD_ConfirmGameRootDesc=다크에스트 던전 게임 루트 폴더('mods' 폴더가 있는 폴더)를 선택하세요.
+korean.DD_ConfirmGameRootDesc=다키스트 던전 게임 루트 폴더('mods' 폴더가 있는 폴더)를 선택하세요.
 korean.DD_ConfirmGameRootSubDesc=설치 프로그램은 모드 로더를 DDModLoader 하위 폴더에 설치하고 dbghelp.dll을 win64 폴더에 넣습니다.
-korean.DD_InvalidGameRoot=선택한 폴더가 다크에스트 던전 게임 루트가 아닙니다:%n%1%n%n'mods', '_windows' 또는 '_windowsnosteam' 폴더가 있는 상위 폴더(게임 루트)를 선택하세요.
+korean.DD_InvalidGameRoot=선택한 폴더가 다키스트 던전 게임 루트가 아닙니다:%n%1%n%n'mods', '_windows' 또는 '_windowsnosteam' 폴더가 있는 상위 폴더(게임 루트)를 선택하세요.
 korean.DD_GameRootCorrected=게임 루트 폴더를 자동으로 찾았습니다:%n%1
 korean.DD_DllNotFound=설치 폴더에서 DDModLoader.dll을 찾을 수 없습니다. 설치가 불완전할 수 있습니다.
 korean.DD_GameRunning=아래 파일이 사용 중이거나 쓸 수 없습니다. 게임(과 설정 도구)을 종료한 후 다시 시도하세요.%n%n%1
 korean.DD_LoaderWriteFailed=모드 로더를 쓸 수 없어 MOD가 로드되지 않습니다:%n%n%1%n%n원인: %2%n%n이 파일은 백신 프로그램에 차단되는 경우가 많습니다. 허용하거나 게임 폴더를 제외 목록에 추가하고, 게임이 꺼진 상태에서 설치 프로그램을 다시 실행하세요.
+korean.DD_LoaderBackupFailed=모드 로더가 설치되지 않아 MOD가 로드되지 않습니다. 이 폴더에는 다른 프로그램의 dbghelp.dll이 이미 있습니다. 백업하지 못해서 덮어쓰지 않았습니다:%n%n%1%n%n원인: %2%n%ndbghelp.dll.bak이라는 이름의 항목이 이미 있는지, 백신이 복사를 차단했는지 확인하세요. 원래 파일을 직접 다른 곳으로 옮겨도 됩니다. 그런 다음 설치 프로그램을 다시 실행하세요.
 korean.DD_LoaderRemoveFailed=모드 로더를 삭제하지 못했습니다. 게임을 종료한 뒤 직접 삭제하세요:%n%n%1
 korean.DD_RestoreFailed=원래 dbghelp.dll을 복원하지 못했습니다(백신이 차단했을 수 있음). 아래 파일의 이름을 dbghelp.dll로 직접 바꾸세요:%n%n%1
-korean.DD_ShortcutName=다크에스트 던전 MOD 로더
-korean.DD_LaunchApp=다크에스트 던전 MOD 로더 실행
+korean.DD_ShortcutName=다키스트 던전 MOD 로더
+korean.DD_LaunchApp=다키스트 던전 MOD 로더 실행
 
 ; ---- 日本語 ----
 japanese.DD_ConfirmGameRootTitle=ゲームフォルダーの確認
-japanese.DD_ConfirmGameRootDesc=ダークエスト・ダンジョンのゲームルートフォルダー（'mods' フォルダーがあるフォルダー）を選択してください。
+japanese.DD_ConfirmGameRootDesc=ダーケスト・ダンジョンのゲームルートフォルダー（'mods' フォルダーがあるフォルダー）を選択してください。
 japanese.DD_ConfirmGameRootSubDesc=インストーラーは MOD ローダーを DDModLoader サブフォルダーにインストールし、dbghelp.dll を win64 フォルダーに配置します。
 japanese.DD_InvalidGameRoot=選択したフォルダーはゲームルートではありません：%n%1%n%n'mods'、'_windows' または '_windowsnosteam' を含む親フォルダー（ゲームルート）を選択してください。
 japanese.DD_GameRootCorrected=ゲームルートフォルダーを自動的に検出しました：%n%1
 japanese.DD_DllNotFound=インストール先に DDModLoader.dll がありません。インストールが不完全な可能性があります。
 japanese.DD_GameRunning=以下のファイルが使用中か書き込めません。ゲーム（と設定ツール）を終了してから再試行してください。%n%n%1
 japanese.DD_LoaderWriteFailed=MOD ローダーを書き込めなかったため、MOD は読み込まれません:%n%n%1%n%n理由: %2%n%nこのファイルはウイルス対策ソフトにブロックされることがあります。許可するかゲームフォルダーを除外リストに追加し、ゲームを終了してからインストーラーを再実行してください。
+japanese.DD_LoaderBackupFailed=MOD ローダーはインストールされなかったため、MOD は読み込まれません。このフォルダーには別のプログラムの dbghelp.dll がすでにあります。バックアップできなかったため、上書きしませんでした:%n%n%1%n%n理由: %2%n%ndbghelp.dll.bak という名前のものがすでにないか、ウイルス対策ソフトがコピーをブロックしていないか確認してください。元のファイルを自分で別の場所に移動してもかまいません。その後、インストーラーを再実行してください。
 japanese.DD_LoaderRemoveFailed=MOD ローダーを削除できませんでした。ゲームを終了後、手動で削除してください:%n%n%1
 japanese.DD_RestoreFailed=元の dbghelp.dll を復元できませんでした（ウイルス対策ソフトにブロックされた可能性があります）。以下のファイル名を dbghelp.dll に変更してください:%n%n%1
-japanese.DD_ShortcutName=ダークエスト・ダンジョン MOD ローダー
-japanese.DD_LaunchApp=ダークエスト・ダンジョン MOD ローダーを起動
+japanese.DD_ShortcutName=ダーケスト・ダンジョン MOD ローダー
+japanese.DD_LaunchApp=ダーケスト・ダンジョン MOD ローダーを起動
 
 ; ---- Deutsch ----
 german.DD_ConfirmGameRootTitle=Spielordner bestätigen
@@ -111,6 +126,7 @@ german.DD_GameRootCorrected=Spielverzeichnis automatisch erkannt:%n%1
 german.DD_DllNotFound=DDModLoader.dll wurde im Installationsverzeichnis nicht gefunden. Die Installation ist möglicherweise unvollständig.
 german.DD_GameRunning=Die folgende Datei wird verwendet oder kann nicht beschrieben werden. Bitte schließen Sie das Spiel (und das Konfigurationstool) und versuchen Sie es erneut.%n%n%1
 german.DD_LoaderWriteFailed=Der Mod-Loader konnte nicht geschrieben werden, MODs werden NICHT geladen:%n%n%1%n%nGrund: %2%n%nDiese Datei wird oft von Antivirensoftware blockiert. Bitte freigeben (oder den Spielordner ausschließen), das Spiel schließen und das Installationsprogramm erneut ausführen.
+german.DD_LoaderBackupFailed=Der Mod-Loader wurde NICHT installiert, MODs werden nicht geladen. In diesem Ordner liegt bereits eine dbghelp.dll eines anderen Programms. Sie konnte nicht gesichert werden und wurde deshalb nicht überschrieben:%n%n%1%n%nGrund: %2%n%nBitte prüfen Sie, ob dort bereits etwas mit dem Namen dbghelp.dll.bak liegt oder ob Antivirensoftware das Kopieren blockiert hat. Sie können die ursprüngliche Datei auch selbst an einen anderen Ort verschieben. Führen Sie danach das Installationsprogramm erneut aus.
 german.DD_LoaderRemoveFailed=Der Mod-Loader konnte nicht entfernt werden. Bitte schließen Sie das Spiel und löschen Sie die Datei manuell:%n%n%1
 german.DD_RestoreFailed=Die ursprüngliche dbghelp.dll konnte nicht wiederhergestellt werden (möglicherweise von Antivirensoftware blockiert). Bitte benennen Sie die folgende Datei manuell in dbghelp.dll um:%n%n%1
 german.DD_ShortcutName=Darkest Dungeon MOD-Loader
@@ -125,6 +141,7 @@ french.DD_GameRootCorrected=Dossier racine du jeu détecté automatiquement :%n%
 french.DD_DllNotFound=DDModLoader.dll est introuvable dans le dossier d'installation. L'installation est peut-être incomplète.
 french.DD_GameRunning=Le fichier ci-dessous est utilisé ou non accessible en écriture. Fermez le jeu (et l'outil de configuration), puis réessayez.%n%n%1
 french.DD_LoaderWriteFailed=Le chargeur de MOD n'a pas pu être écrit ; les MOD ne seront PAS chargés :%n%n%1%n%nRaison : %2%n%nCe fichier est souvent bloqué par un antivirus. Autorisez-le (ou ajoutez le dossier du jeu aux exclusions), fermez le jeu, puis relancez le programme d'installation.
+french.DD_LoaderBackupFailed=Le chargeur de MOD n'a PAS été installé ; les MOD ne seront pas chargés. Ce dossier contient déjà une dbghelp.dll d'un autre programme. Elle n'a pas pu être sauvegardée et n'a donc pas été remplacée :%n%n%1%n%nRaison : %2%n%nVérifiez si un élément nommé dbghelp.dll.bak existe déjà, ou si un antivirus a bloqué la copie. Vous pouvez aussi déplacer vous-même le fichier d'origine. Relancez ensuite le programme d'installation.
 french.DD_LoaderRemoveFailed=Le chargeur de MOD n'a pas pu être supprimé. Fermez le jeu et supprimez le fichier manuellement :%n%n%1
 french.DD_RestoreFailed=La dbghelp.dll d'origine n'a pas pu être restaurée (antivirus bloqué). Renommez manuellement le fichier ci-dessous en dbghelp.dll :%n%n%1
 french.DD_ShortcutName=Chargeur de MOD de Darkest Dungeon
@@ -144,7 +161,8 @@ Source: "预制功能说明 Built-in Features.md"; DestDir: "{app}"; Flags: igno
 Source: "预制功能说明 Built-in Features.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; 【新增】把整个 DD Mod Lib 目录递归复制到 游戏根\mods\DD Mod Lib
 ; 依赖 [Code] 中的 GetUserGameRoot 返回用户在向导页选择的游戏根目录
-Source: "DD Mod Lib\*"; DestDir: "{code:GetUserGameRoot}\mods\DD Mod Lib"; \
+; 信任名单是每个玩家自己的，混在打包目录里也不能装进去
+Source: "DD Mod Lib\*"; DestDir: "{code:GetUserGameRoot}\mods\DD Mod Lib"; Excludes: "DDModLoader.trust*"; \
     Flags: recursesubdirs createallsubdirs ignoreversion
 ; 预制插件的配置文件统一放到 DDModLoader\cfg，重新安装时保留玩家已修改的数值
 Source: "cfg\*.cfg"; DestDir: "{code:GetUserGameRoot}\DDModLoader\cfg"; Flags: onlyifdoesntexist
@@ -180,6 +198,8 @@ const
   RosterVariables = '\campaign\roster\roster.variables.json';
   RosterOldBackup = '\campaign\roster\roster.variables.json.vanilla.bak';
   RosterKeep = '\campaign\roster\roster.variables.json.ddmodloader-keep';
+  UninstallKeys = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\';
+  OldAppNameCount = 5;
 
 var
   GameRootPage: TInputDirWizardPage;
@@ -254,12 +274,71 @@ begin
   Result := NormalizeDirPath(Result);
 end;
 
-// 判断是否是有效的游戏根目录
-function IsValidGameRoot(const Path: String): Boolean;
+// 以前用过的名字，除了中文名。没有写 AppId 的旧包（2026-12-20 和以前的）的卸载记录用它，桌面快捷方式也叫它。
+// 这些是已经装出去的，界面上的名字改了，这里照旧（韩文、日文的 2026-12-23 改过）
+function OldAppName(Index: Integer): String;
 begin
-  Result := DirExists(Path + '\mods') or
-            DirExists(Path + '\_windows') or
-            DirExists(Path + '\_windowsnosteam');
+  case Index of
+    0: Result := 'Darkest Dungeon Mod Loader';
+    1: Result := '다크에스트 던전 MOD 로더';
+    2: Result := 'ダークエスト・ダンジョン MOD ローダー';
+    3: Result := 'Darkest Dungeon MOD-Loader';
+    4: Result := 'Chargeur de MOD de Darkest Dungeon';
+  end;
+end;
+
+// 去掉用旧名字装在同一个目录里的卸载程序和它的记录。留着的话，它卸载时不带后来的修复，还会删掉新装的文件
+procedure RemoveOldUninstallers;
+var
+  I: Integer;
+  Key, AppDir, OldDir, Exe: String;
+begin
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  for I := 0 to OldAppNameCount - 1 do
+  begin
+    Key := UninstallKeys + OldAppName(I) + '_is1';
+    if RegQueryStringValue(HKLM32, Key, 'Inno Setup: App Path', OldDir) and
+       (CompareText(RemoveBackslashUnlessRoot(OldDir), AppDir) = 0) then
+    begin
+      if RegQueryStringValue(HKLM32, Key, 'UninstallString', Exe) then
+      begin
+        Exe := RemoveQuotes(Exe);
+        if (CompareText(ExtractFileDir(Exe), AppDir) = 0) and (Pos('unins', Lowercase(ExtractFileName(Exe))) = 1) then
+        begin
+          DeleteFile(Exe);
+          DeleteFile(ChangeFileExt(Exe, '.dat'));
+          DeleteFile(ChangeFileExt(Exe, '.msg'));
+        end;
+      end;
+      RegDeleteKeyIncludingSubkeys(HKLM32, Key);
+      Log('清理了旧的卸载记录 ' + Key);
+    end;
+  end;
+end;
+
+// 这次建了桌面快捷方式的话，旧名字的就多余了，去掉。没有建时旧的留着，它照样打得开
+procedure RemoveOldShortcuts;
+var
+  I: Integer;
+  Desktop, Current: String;
+begin
+  Desktop := ExpandConstant('{autodesktop}\');
+  Current := CustomMessage('DD_ShortcutName');
+  if not FileExists(Desktop + Current + '.lnk') then Exit;
+  for I := 0 to OldAppNameCount - 1 do
+    if CompareText(OldAppName(I), Current) <> 0 then
+      DeleteFile(Desktop + OldAppName(I) + '.lnk');
+end;
+
+// 判断是否是有效的游戏根目录（先规范化，所有调用点都受益）
+function IsValidGameRoot(const Path: String): Boolean;
+var
+  P: String;
+begin
+  P := NormalizeDirPath(Path);
+  Result := DirExists(P + '\mods') or
+            DirExists(P + '\_windows') or
+            DirExists(P + '\_windowsnosteam');
 end;
 
 // 在指定 Steam 主目录及其 libraryfolders.vdf 列出的所有库里找游戏根目录
@@ -448,7 +527,7 @@ begin
     Result := FmtMessage(CustomMessage('DD_GameRunning'), [Locked]);
 end;
 
-// 把加载器写成 Dir\dbghelp.dll。原来的 dbghelp.dll 不是我们的才备份成 .bak，卸载时还原
+// 把加载器写成 Dir\dbghelp.dll。原来的 dbghelp.dll 不是我们的才备份成 .bak，卸载时还原；备份不成就不覆盖
 procedure InstallLoader(const Source, Dir: String);
 var
   Target, Backup: String;
@@ -465,7 +544,17 @@ begin
     DeleteFile(Backup);
   // 备份用复制，不用改名：写入被拒（杀毒软件拦截这个文件名）时，原来的文件还在原处
   if FileExists(Target) and not IsOurLoader(Target) and not FileExists(Backup) then
-    BackedUp := CopyFile(Target, Backup, True);
+  begin
+    BackedUp := CopyFileW(Target, Backup, True);
+    if not BackedUp then
+    begin
+      Code := DLLGetLastError;
+      Log(Format('没能备份原来的 %s，错误码 %d，没有覆盖它', [Target, Code]));
+      LoaderFailed := True;
+      SuppressibleMsgBox(FmtMessage(CustomMessage('DD_LoaderBackupFailed'), [Target, SysErrorMessage(Code)]), mbError, MB_OK, IDOK);
+      Exit;
+    end;
+  end;
 
   if CopyFileW(Source, Target, False) then
   begin
@@ -488,6 +577,7 @@ begin
 
   if CurStep = ssInstall then
   begin
+    RemoveOldUninstallers;
     MigrateLegacyFiles;
     // 旧包把本体的阈值表换成了 8 级，原文件在 .vanilla.bak
     if FileExists(GameRoot + RosterOldBackup) and DeleteFile(GameRoot + RosterVariables) then
@@ -496,6 +586,7 @@ begin
 
   if CurStep = ssPostInstall then
   begin
+    RemoveOldShortcuts;
     if not DirExists(GameRoot) then Exit;
 
     // 把 GameRoot 落盘，供卸载时读取
@@ -521,10 +612,17 @@ begin
   if LoaderFailed then Result := 100;
 end;
 
-// 安装时记下的游戏目录，没有或者目录已经不在时返回 False
+// 安装时记下的游戏目录。没有记录（用另一个管理员账号卸载、注册表清理过）或者目录已经不在时，看安装目录的上一级是不是，
+// 默认就装在那里。都不是时返回 False
 function UninstallGameRoot(var GameRoot: String): Boolean;
 begin
   Result := RegQueryStringValue(HKCU, 'Software\DDModLoader', 'GameRoot', GameRoot) and DirExists(GameRoot);
+  if not Result then
+  begin
+    GameRoot := ExtractFileDir(RemoveBackslashUnlessRoot(ExpandConstant('{app}')));
+    Result := IsValidGameRoot(GameRoot);
+    if Result then Log('没有记下的游戏目录，用安装目录的上一级 ' + GameRoot);
+  end;
 end;
 
 function InitializeUninstall: Boolean;
@@ -560,6 +658,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   GameRoot, ModLibDir: String;
+  I: Integer;
 begin
   if not UninstallGameRoot(GameRoot) then Exit;
 
@@ -586,6 +685,13 @@ begin
       DelTree(ModLibDir, True, True, True);
 
     DeleteFile(GameRoot + '\DDModLoader.cfg');
+    // 配置工具的信任名单。导出的 DDModLoader.trust-*.txt 是玩家自己的备份，留着
+    DeleteFile(GameRoot + '\DDModLoader.trust.txt');
+    DeleteFile(GameRoot + '\DDModLoader.trust.txt.tmp');
+
+    // 旧包建的桌面快捷方式记在被 RemoveOldUninstallers 清理掉的记录里，升级时没有建新的就还在
+    for I := 0 to OldAppNameCount - 1 do
+      DeleteFile(ExpandConstant('{autodesktop}\') + OldAppName(I) + '.lnk');
 
     // 自定义安装目录时配置和日志不在 {app} 下，这里按游戏目录再清理一次
     DelTree(GameRoot + '\DDModLoader\cfg', True, True, True);
