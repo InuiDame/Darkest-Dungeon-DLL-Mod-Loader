@@ -4,8 +4,11 @@
 #define MyAppNameJa "ダークエスト・ダンジョン MOD ローダー"
 #define MyAppNameDe "Darkest Dungeon MOD-Loader"
 #define MyAppNameFr "Chargeur de MOD de Darkest Dungeon"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "2026.12.19.1"
+#endif
 #define MyAppPublisher "InuiDame"
+#define MyAppCopyright "Copyright (C) 2026 InuiDame"
 #define MyAppExeName "DDModLoaderGUI.exe"
 
 [Setup]
@@ -14,6 +17,13 @@ PrivilegesRequired=admin
 AppName={code:GetLocalizedAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+; 输出安装文件的 Windows 版本信息资源（文件版本、产品名称、文件说明、版权）
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoProductName=暗黑地牢 MOD 加载器
+VersionInfoDescription=暗黑地牢 MOD 加载器安装程序
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoCopyright={#MyAppCopyright}
 UsePreviousLanguage=no
 ; 默认安装到游戏根目录下的 DDModLoader 文件夹
 DefaultDirName={code:GetGameRoot}\DDModLoader
