@@ -1,0 +1,9 @@
+LIBRARY dbghelp
+EXPORTS
+    MiniDumpWriteDump
+    SymInitialize
+    SymGetModuleBase
+    SymFunctionTableAccess
+    SymGetLineFromAddr
+    SymSetOptions
+    StackWalk
